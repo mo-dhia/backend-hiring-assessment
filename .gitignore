@@ -17,3 +17,12 @@ go.work.sum
 
 # macOS.
 .DS_Store
+
+# Local AI assistant files.
+CLAUDE.md
+claude.md
+AGENTS.md
+agents.md
+GEMINI.md
+gemini.md
+[Aa]ssistant/
