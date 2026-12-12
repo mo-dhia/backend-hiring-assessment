@@ -38,16 +38,18 @@ func TestGetAdByID(t *testing.T) {
 		_, err := usecase.NewGetAdByIDFunc(m)(ctx, id)
 
 		assert.ErrorIs(t, err, adsdao.ErrNotFound)
+		assert.ErrorContains(t, err, id.String())
 	})
 
 	t.Run("preserves unexpected DAO errors", func(t *testing.T) {
 		m := mockdao.New(t)
-		id := domain.AdID(1)
+		id := domain.AdID(7301)
 		dbErr := errors.New("connection reset")
 		m.On("GetAdByID", caller, id).Return(domain.Ad{}, dbErr).Once()
 
 		_, err := usecase.NewGetAdByIDFunc(m)(ctx, id)
 
 		assert.ErrorIs(t, err, dbErr)
+		assert.ErrorContains(t, err, id.String())
 	})
 }
