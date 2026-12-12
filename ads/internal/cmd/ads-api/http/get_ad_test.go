@@ -57,18 +57,17 @@ func TestHandlerGetAd(t *testing.T) {
 		assert.Equal(t, createdAt, got.CreatedAt)
 	})
 
-	t.Run("returns 400 when adID is not a number", func(t *testing.T) {
-		srv := newGetAdServer(func(_ context.Context, _ domain.AdID) (domain.Ad, error) {
-			t.Fatal("usecase should not be called")
+	t.Run("rejects invalid ad IDs before lookup", func(t *testing.T) {
+		router := NewRouter(Usecases{GetAd: func(_ context.Context, _ domain.AdID) (domain.Ad, error) {
+			t.Fatal("invalid IDs must not reach the use case")
 			return domain.Ad{}, nil
-		})
-		defer srv.Close()
+		}})
 
-		resp, err := http.Get(srv.URL + "/ads/not-a-number")
-		require.NoError(t, err)
-		defer resp.Body.Close()
-
-		assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+		for _, id := range []string{"not-a-number", "9223372036854775808"} { // 2^63 overflows int64.
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ads/"+id, nil))
+			assert.Equal(t, http.StatusBadRequest, rec.Code, "ad ID %q", id)
+		}
 	})
 
 	t.Run("returns 404 when ad does not exist", func(t *testing.T) {
