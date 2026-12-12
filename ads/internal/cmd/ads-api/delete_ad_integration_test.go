@@ -154,7 +154,7 @@ func waitForBlockedDeletes(t *testing.T, ctx context.Context, tx pgx.Tx, results
 	const query = `
 		SELECT count(DISTINCT pid) FROM pg_locks
 		WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database())
-		  AND relation = 'ads'::regclass AND mode = 'RowExclusiveLock'
+		  AND relation = 'ads'::regclass AND locktype = 'relation'
 		  AND pid <> pg_backend_pid() AND cardinality(pg_blocking_pids(pid)) > 0`
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
