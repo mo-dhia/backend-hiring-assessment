@@ -2,8 +2,8 @@ openapi: "3.0.3"
 
 info:
   title: Ads API
-  description: Classified ads — list, read, and create ads.
-  version: "1.0.0"
+  description: List, read, create, and delete classified ads.
+  version: "1.1.0"
 
 servers:
   - url: http://localhost:8080
@@ -90,18 +90,18 @@ paths:
           description: Unexpected server error.
 
   /ads/{adID}:
+    parameters:
+      - name: adID
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+        example: 1
     get:
       summary: Get an ad by ID
       operationId: getAd
       tags: [ads]
-      parameters:
-        - name: adID
-          in: path
-          required: true
-          schema:
-            type: integer
-            format: int64
-          example: 1
       responses:
         "200":
           description: The requested ad.
@@ -116,13 +116,34 @@ paths:
         "500":
           description: Unexpected server error.
 
+    delete:
+      summary: Delete an ad owned by the caller
+      operationId: deleteAdByID
+      tags: [ads]
+      security:
+        - userID: []
+      description: |
+        Supply the owner's UUID in the Authorization header. The operation
+        removes the ad permanently. Repeating a successful deletion returns 404.
+      responses:
+        "204":
+          description: The ad was deleted. The response has no body.
+        "400":
+          description: The ad ID is not a signed 64-bit integer.
+        "401":
+          description: The Authorization header is missing or blank.
+        "404":
+          description: No ad matches both the requested ID and the caller.
+        "500":
+          description: Unexpected server error.
+
 components:
   securitySchemes:
     userID:
       type: apiKey
       in: header
       name: Authorization
-      description: The caller's user ID. No token validation is performed — the value is used as-is as the owner identifier.
+      description: This sample trusts the caller's user ID in the Authorization header. It does not verify a token.
 
   schemas:
     Ad:
