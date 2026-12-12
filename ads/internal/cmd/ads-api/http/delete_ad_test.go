@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	adsdao "github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/domain"
+	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/common/middleware"
 )
 
 func TestHandlerDeleteAd(t *testing.T) {
@@ -56,6 +57,25 @@ func TestHandlerDeleteAd(t *testing.T) {
 			assert.Empty(t, rec.Body.String())
 		})
 	}
+}
+
+func TestDeleteAdUsesCallerFromContext(t *testing.T) {
+	var received domain.UserID
+	handler := handlerDeleteAd(func(_ context.Context, _ domain.AdID, owner domain.UserID) error {
+		received = owner
+		return nil
+	})
+	// Remove the raw header after RequireAuth records the caller in the context.
+	auth := middleware.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Del("Authorization")
+		handler.ServeHTTP(w, r)
+	}))
+	req := httptest.NewRequest(http.MethodDelete, "/ads/42", nil)
+	req.SetPathValue("adID", "42")
+	req.Header.Set("Authorization", "caller")
+	auth.ServeHTTP(httptest.NewRecorder(), req)
+
+	assert.Equal(t, domain.UserID("caller"), received)
 }
 
 func TestDeleteAdRejectsInvalidRequests(t *testing.T) {
