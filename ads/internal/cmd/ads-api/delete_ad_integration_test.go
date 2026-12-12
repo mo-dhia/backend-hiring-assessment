@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -80,9 +81,9 @@ func TestConcurrentDeleteAdByIDPostgres(t *testing.T) {
 	const owner = "aaaaaaaa-0000-0000-0000-000000000001"
 	const other = "bbbbbbbb-0000-0000-0000-000000000002"
 	for _, tc := range []struct {
-		name  string
-		owner string
-		want  []int
+		name     string
+		newOwner string
+		want     []int
 	}{
 		{"one delete wins", owner, []int{http.StatusNoContent, http.StatusNotFound}},
 		{"former owner cannot delete after transfer", other, []int{http.StatusNotFound, http.StatusNotFound}},
@@ -96,24 +97,28 @@ func TestConcurrentDeleteAdByIDPostgres(t *testing.T) {
 			// The previous owner is visible to readers until this writer commits.
 			tx, err := control.Begin(ctx)
 			require.NoError(t, err)
-			defer func() {
+			var requests sync.WaitGroup
+			// On failure the deferred cancel runs first. Release the row lock and
+			// join both requests before the fixture closes the pool.
+			t.Cleanup(func() {
 				rollback, stop := context.WithTimeout(context.Background(), 5*time.Second)
 				defer stop()
 				_ = tx.Rollback(rollback)
-			}()
-			tag, err := tx.Exec(ctx, "UPDATE ads SET user_id = $1 WHERE id = 1", tc.owner)
+				requests.Wait()
+			})
+			tag, err := tx.Exec(ctx, "UPDATE ads SET user_id = $1 WHERE id = 1", tc.newOwner)
 			require.NoError(t, err)
 			require.Equal(t, int64(1), tag.RowsAffected())
 
 			results := make(chan int, 2)
 			for range 2 {
-				go func() {
+				requests.Go(func() {
 					req := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/ads/1", nil)
 					req.Header.Set("Authorization", strings.ToUpper(owner))
 					rec := httptest.NewRecorder()
 					router.ServeHTTP(rec, req)
 					results <- rec.Code
-				}()
+				})
 			}
 
 			waitForBlockedDeletes(t, ctx, tx, results)
@@ -130,12 +135,12 @@ func TestConcurrentDeleteAdByIDPostgres(t *testing.T) {
 			assert.ElementsMatch(t, tc.want, got)
 
 			ad, err := store.GetAdByID(ctx, 1)
-			if tc.owner == owner {
+			if tc.newOwner == owner {
 				require.ErrorIs(t, err, adsdao.ErrNotFound)
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, other, ad.UserID.String())
+			assert.Equal(t, tc.newOwner, ad.UserID.String())
 		})
 	}
 }
@@ -159,7 +164,7 @@ func waitForBlockedDeletes(t *testing.T, ctx context.Context, tx pgx.Tx, results
 		case <-ctx.Done():
 			t.Fatalf("only %d of 2 DELETE requests blocked before the deadline", waiting)
 		case <-tick.C:
-			require.NoError(t, tx.QueryRow(ctx, query).Scan(&waiting))
+			require.NoError(t, tx.QueryRow(ctx, query).Scan(&waiting), "last observed %d of 2 blocked requests", waiting)
 		}
 	}
 }
