@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,7 +23,7 @@ import (
 func TestDeleteAdByIDPostgres(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	store := newDeleteTestStore(t, ctx)
+	store, _ := newDeleteTestStore(t, ctx)
 	router := adshttp.NewRouter(adshttp.Usecases{
 		DeleteAd: usecase.NewDeleteAdByIDFunc(store),
 		GetAd:    usecase.NewGetAdByIDFunc(store),
@@ -59,34 +60,93 @@ func TestDeleteAdByIDPostgres(t *testing.T) {
 }
 
 func TestConcurrentDeleteAdByIDPostgres(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	store := newDeleteTestStore(t, ctx)
-	router := adshttp.NewRouter(adshttp.Usecases{DeleteAd: usecase.NewDeleteAdByIDFunc(store)})
+	const owner = "aaaaaaaa-0000-0000-0000-000000000001"
+	const other = "bbbbbbbb-0000-0000-0000-000000000002"
+	for _, tc := range []struct {
+		name  string
+		owner string
+		want  []int
+	}{
+		{"one delete wins", owner, []int{http.StatusNoContent, http.StatusNotFound}},
+		{"former owner cannot delete after transfer", other, []int{http.StatusNotFound, http.StatusNotFound}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			store, control := newDeleteTestStore(t, ctx)
+			router := adshttp.NewRouter(adshttp.Usecases{DeleteAd: usecase.NewDeleteAdByIDFunc(store)})
 
-	start := make(chan struct{})
-	results := make(chan int, 2)
-	for range 2 {
-		go func() {
-			req := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/ads/1", nil)
-			req.Header.Set("Authorization", "AAAAAAAA-0000-0000-0000-000000000001")
-			rec := httptest.NewRecorder()
-			<-start
-			router.ServeHTTP(rec, req)
-			results <- rec.Code
-		}()
+			// The previous owner is visible to readers until this writer commits.
+			tx, err := control.Begin(ctx)
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback(context.Background()) }()
+			tag, err := tx.Exec(ctx, "UPDATE ads SET user_id = $1 WHERE id = 1", tc.owner)
+			require.NoError(t, err)
+			require.Equal(t, int64(1), tag.RowsAffected())
+
+			results := make(chan int, 2)
+			for range 2 {
+				go func() {
+					req := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/ads/1", nil)
+					req.Header.Set("Authorization", strings.ToUpper(owner))
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					results <- rec.Code
+				}()
+			}
+
+			waitForBlockedDeletes(t, ctx, tx, results)
+			require.NoError(t, tx.Commit(ctx))
+			var got []int
+			for range 2 {
+				select {
+				case status := <-results:
+					got = append(got, status)
+				case <-ctx.Done():
+					t.Fatalf("DELETE requests did not finish after commit, received %v", got)
+				}
+			}
+			assert.ElementsMatch(t, tc.want, got)
+
+			ad, err := store.GetAdByID(ctx, 1)
+			if tc.owner == owner {
+				require.ErrorIs(t, err, adsdao.ErrNotFound)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, other, ad.UserID.String())
+		})
 	}
-	close(start)
+}
 
-	assert.ElementsMatch(t, []int{http.StatusNoContent, http.StatusNotFound}, []int{<-results, <-results})
-	_, err := store.GetAdByID(ctx, 1)
-	assert.ErrorIs(t, err, adsdao.ErrNotFound)
+// Count distinct blocked sessions on this test's table. The second DELETE
+// can be queued behind the first one instead of waiting directly on our lock.
+func waitForBlockedDeletes(t *testing.T, ctx context.Context, tx pgx.Tx, results <-chan int) {
+	t.Helper()
+	const query = `
+		SELECT count(DISTINCT pid) FROM pg_locks
+		WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database())
+		  AND relation = 'ads'::regclass AND mode = 'RowExclusiveLock'
+		  AND pid <> pg_backend_pid() AND cardinality(pg_blocking_pids(pid)) > 0`
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	var waiting int
+	for waiting < 2 {
+		select {
+		case status := <-results:
+			t.Fatalf("DELETE returned %d before the writer committed", status)
+		case <-ctx.Done():
+			t.Fatalf("only %d of 2 DELETE requests blocked before the deadline", waiting)
+		case <-tick.C:
+			require.NoError(t, tx.QueryRow(ctx, query).Scan(&waiting))
+		}
+	}
 }
 
 func TestDeleteAdRollbackPostgres(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	store := newDeleteTestStore(t, ctx)
+	store, _ := newDeleteTestStore(t, ctx)
 	tx, err := store.Begin(ctx)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
@@ -105,7 +165,7 @@ func TestDeleteAdRollbackPostgres(t *testing.T) {
 
 // Set ADS_TEST_DATABASE_URL to a test database that allows CREATE SCHEMA.
 // Writes must be visible across pooled connections, so each test owns one schema.
-func newDeleteTestStore(t *testing.T, ctx context.Context) *postgres.DAO {
+func newDeleteTestStore(t *testing.T, ctx context.Context) (*postgres.DAO, *pgx.Conn) {
 	t.Helper()
 	dsn := os.Getenv("ADS_TEST_DATABASE_URL")
 	if dsn == "" {
@@ -144,5 +204,5 @@ func newDeleteTestStore(t *testing.T, ctx context.Context) *postgres.DAO {
 	store, err := postgres.New(ctx, connStr)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, store.Close()) })
-	return store
+	return store, conn
 }
