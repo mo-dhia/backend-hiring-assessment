@@ -118,7 +118,7 @@ paths:
 
     delete:
       summary: Delete an ad owned by the caller
-      operationId: deleteAdByID
+      operationId: deleteAd
       tags: [ads]
       security:
         - userID: []
