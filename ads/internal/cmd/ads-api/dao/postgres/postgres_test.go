@@ -171,13 +171,23 @@ func TestDeleteAdByID(t *testing.T) {
 		})
 	}
 
+	t.Run("honors cancellation before executing the delete", func(t *testing.T) {
+		dao, _ := newMockDAO(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		err := dao.DeleteAdByID(ctx, id, owner)
+		assert.ErrorIs(t, err, context.Canceled)
+	})
+
 	t.Run("preserves the execution error", func(t *testing.T) {
 		dao, mock := newMockDAO(t)
-		mock.ExpectExec(query).WithArgs(int64(id), owner.String()).WillReturnError(context.Canceled)
+		dbErr := errors.New("connection reset")
+		mock.ExpectExec(query).WithArgs(int64(id), owner.String()).WillReturnError(dbErr)
 
 		err := dao.DeleteAdByID(t.Context(), id, owner)
-
-		assert.ErrorIs(t, err, context.Canceled)
+		assert.ErrorIs(t, err, dbErr)
+		assert.NotErrorIs(t, err, adsdao.ErrNotFound)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
