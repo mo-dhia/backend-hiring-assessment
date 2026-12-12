@@ -124,7 +124,13 @@ paths:
         - userID: []
       description: |
         Supply the owner's UUID in the Authorization header, as for ad creation.
-        Deletion is permanent. Repeating a successful deletion returns 404.
+        The service checks for a nonblank header before parsing the ad ID.
+        The request needs no body. Query parameters and body fields cannot
+        override the caller.
+
+        Deletion is permanent. Success returns an empty 204. A retry returns
+        404 because the ad no longer matches. A 404 can also mean a different
+        owner, so clients cannot infer that the ad is absent for everyone.
 
         This sample trusts the supplied UUID. Anyone with direct access can use
         the owner ID from a public ad to impersonate that owner. In production,
@@ -138,7 +144,7 @@ paths:
         "401":
           description: The Authorization header is missing or blank.
         "404":
-          description: The ad is absent, belongs to another caller or the supplied UUID is invalid.
+          description: The ad is absent, the caller does not own it, or the caller UUID is invalid.
         "500":
           description: Unexpected server error.
 
