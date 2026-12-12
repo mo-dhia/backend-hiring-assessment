@@ -136,7 +136,7 @@ func TestDeleteAdByID(t *testing.T) {
 	const id domain.AdID = 4294967297
 	const owner domain.UserID = "00000000-0000-0000-0000-000000000001"
 	// Both predicates must apply to the same statement, even without a live database.
-	query := "^" + regexp.QuoteMeta("DELETE FROM ads WHERE id = $1 AND user_id::text = lower($2)") + "$"
+	query := "^" + regexp.QuoteMeta("DELETE FROM ads WHERE id = $1 AND user_id = (CASE WHEN pg_input_is_valid($2, 'uuid') THEN $2 END)::uuid") + "$"
 
 	for _, tc := range []struct {
 		name string
