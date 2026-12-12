@@ -102,7 +102,8 @@ func TestDeleteAdRollbackPostgres(t *testing.T) {
 	assert.Equal(t, "sofa", ad.Title)
 }
 
-// Set ADS_TEST_DATABASE_URL to a test database that allows CREATE SCHEMA.
+// Set ADS_TEST_DATABASE_URL to a PostgreSQL 16+ test database that allows
+// CREATE SCHEMA. The delete query uses pg_input_is_valid, available since 16.
 // Writes must be visible across pooled connections, so each test owns one schema.
 func newDeleteTestStore(t *testing.T, ctx context.Context) *postgres.DAO {
 	t.Helper()
