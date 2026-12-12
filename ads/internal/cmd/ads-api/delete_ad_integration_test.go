@@ -79,6 +79,24 @@ func TestConcurrentDeleteAdByIDPostgres(t *testing.T) {
 	assert.ErrorIs(t, err, adsdao.ErrNotFound)
 }
 
+func TestDeleteAdRollbackPostgres(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	store := newDeleteTestStore(t, ctx)
+	tx, err := store.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+
+	require.NoError(t, tx.DeleteAdByID(ctx, 2, "bbbbbbbb-0000-0000-0000-000000000002"))
+	_, err = tx.GetAdByID(ctx, 2)
+	require.ErrorIs(t, err, adsdao.ErrNotFound)
+
+	require.NoError(t, tx.Rollback())
+	ad, err := store.GetAdByID(ctx, 2)
+	require.NoError(t, err)
+	assert.Equal(t, "sofa", ad.Title)
+}
+
 // Set ADS_TEST_DATABASE_URL to a test database that allows CREATE SCHEMA.
 // Writes must be visible across pooled connections, so each test owns one schema.
 func newDeleteTestStore(t *testing.T, ctx context.Context) *postgres.DAO {
