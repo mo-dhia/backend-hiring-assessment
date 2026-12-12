@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	adsdao "github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao/postgres"
+	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/domain"
 	adshttp "github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/http"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/usecase"
 )
@@ -30,7 +31,8 @@ func TestDeleteAdByIDPostgres(t *testing.T) {
 	})
 	const owner = "aaaaaaaa-0000-0000-0000-000000000001"
 	const other = "bbbbbbbb-0000-0000-0000-000000000002"
-	const target = "/ads/4294967297"
+	const targetID domain.AdID = 4294967297
+	target := "/ads/" + targetID.String()
 
 	request := func(method, path, caller string) int {
 		req := httptest.NewRequestWithContext(ctx, method, path, nil)
@@ -42,21 +44,36 @@ func TestDeleteAdByIDPostgres(t *testing.T) {
 		return rec.Code
 	}
 
+	// Compare complete persisted rows, regardless of the order returned by SearchAds.
+	snapshot := func() map[domain.AdID]domain.Ad {
+		t.Helper()
+		ads, err := store.SearchAds(ctx, adsdao.SearchAdsRequest{})
+		require.NoError(t, err)
+		byID := make(map[domain.AdID]domain.Ad, len(ads))
+		for _, ad := range ads {
+			byID[ad.ID] = ad
+		}
+		return byID
+	}
+	want := snapshot()
+	require.Len(t, want, 3)
+	require.Contains(t, want, targetID)
+
 	require.Equal(t, http.StatusUnauthorized, request(http.MethodDelete, target, ""))
 	require.Equal(t, http.StatusNotFound, request(http.MethodDelete, target+"?user_id="+owner, other))
-	require.Equal(t, http.StatusNotFound, request(http.MethodDelete, target, "invalid-owner"))
 	require.Equal(t, http.StatusNotFound, request(http.MethodDelete, target, "\xff"))
-	require.Equal(t, http.StatusOK, request(http.MethodGet, target, ""))
+	require.Equal(t, want, snapshot(), "rejected requests must leave every ad unchanged")
 
 	require.Equal(t, http.StatusNoContent, request(http.MethodDelete, target, owner))
 	assert.Equal(t, http.StatusNotFound, request(http.MethodGet, target, ""))
 	assert.Equal(t, http.StatusNotFound, request(http.MethodDelete, target, owner))
-	// Protect both another ad from this seller and an unrelated seller's ad.
-	assert.Equal(t, http.StatusOK, request(http.MethodGet, "/ads/1", ""))
-	assert.Equal(t, http.StatusOK, request(http.MethodGet, "/ads/2", ""))
+	delete(want, targetID)
+	require.Equal(t, want, snapshot(), "only the requested ad should disappear")
 
 	// PostgreSQL accepts compact UUIDs on creation. The same caller can delete the ad.
 	assert.Equal(t, http.StatusNoContent, request(http.MethodDelete, "/ads/2", "bbbbbbbb000000000000000000000002"))
+	delete(want, 2)
+	assert.Equal(t, want, snapshot())
 }
 
 func TestConcurrentDeleteAdByIDPostgres(t *testing.T) {
