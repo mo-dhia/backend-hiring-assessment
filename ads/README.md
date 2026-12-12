@@ -1,9 +1,11 @@
-# Deleting an ad
+# Ads API
+
+## Deleting an ad
 
 `DELETE /ads/{adID}` permanently removes one ad. The service takes a signed 64-bit
 ID from the path and the caller from the request context. PostgreSQL matches
-the ID and owner in one statement. If ownership changes while a delete waits
-for a row lock, the former owner's request cannot remove the transferred ad.
+the ID and owner in one statement. If another writer changes the owner while a
+delete waits for a row lock, the former owner cannot remove the transferred ad.
 
 The [OpenAPI contract](internal/cmd/ads-api/specs/openapi.yaml) describes the
 request. Use the sample's raw owner UUID in `Authorization`. The sample trusts
@@ -22,8 +24,9 @@ the ad absent. Another caller can receive the same status while the ad is still 
 
 ## Try it locally
 
-Start the [sample stack](../README.md#launching-the-stack) and run this example
-from a shell with curl and Python 3. It creates a disposable listing and uses
+From the repository root, run `docker compose up -d --build --wait` to build
+the [sample stack](../README.md#launching-the-stack) and wait for its health checks.
+The example requires curl and Python 3. It creates a disposable listing and uses
 only the ID returned by that request. Expect `204` followed by `404`.
 
 ```sh
@@ -46,12 +49,13 @@ only the ID returned by that request. Expect `204` followed by `404`.
 
 From the repository root, run `go test -count=1 ./...` for the default suite.
 It checks routing, caller selection, signed IDs, UUID formats, SQL arguments,
-cancellation and error mapping. Without `ADS_TEST_DATABASE_URL`, database
-tests skip. Use `-v` to see the skip reason.
+requests canceled before execution and error mapping. Database tests skip
+when `ADS_TEST_DATABASE_URL` is unset. Use `-v` to see the skip reason.
 
 For the full suite, use a disposable PostgreSQL database. These commands start
 only the database from [Compose](../docker-compose.yml). The tests run the Go
-handlers directly.
+handlers directly. The race detector requires cgo and a C compiler. Omit
+`-race` to run the same scenarios without race detection.
 
 ```sh
 docker compose up -d --wait ads-database
@@ -73,8 +77,14 @@ go test -v -count=10 -run 'Delete.*Postgres' ./ads/internal/cmd/ads-api
 | Concurrent deletes | Two database sessions wait on the same row. With the same owner, only one delete succeeds. After a transfer, both former-owner requests return 404 and the new owner keeps the ad. |
 | Rollback | Rejecting an invalid caller leaves the transaction usable. A subsequent delete is visible inside that transaction and rollback restores the row. |
 
-Each delete test creates a private schema, runs the table migration, then drops
-the schema during cleanup. Use a role with permission to create schemas and
-temporary tables. The concurrency test needs three connections to the same
-database and checks blocked sessions through `pg_locks` and `pg_blocking_pids`.
-A timeout means the test could not confirm both waits or complete the requests.
+Each delete test needs permission to create a schema. The test runs the table
+migration there and drops the schema in a fresh session during cleanup.
+The full suite also needs temporary table privileges for the GET tests.
+
+The concurrency test assumes PostgreSQL's default
+`READ COMMITTED` isolation and needs three simultaneous connections. It
+checks `pg_locks` and `pg_blocking_pids` before releasing the row. The test
+simulates a transfer with SQL. The API has no transfer endpoint.
+
+If you started the database only for these tests, stop it with
+`docker compose stop ads-database`.
