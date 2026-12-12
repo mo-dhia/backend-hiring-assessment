@@ -159,8 +159,12 @@ func (d *DAO) GetAdByID(ctx context.Context, id domain.AdID) (domain.Ad, error) 
 
 // DeleteAdByID deletes an ad only when it belongs to ownerID.
 func (d *DAO) DeleteAdByID(ctx context.Context, id domain.AdID, ownerID domain.UserID) error {
-	// Match the canonical UUID text so an unrecognized caller ID cannot cause a UUID cast error.
-	const query = `DELETE FROM ads WHERE id = $1 AND user_id::text = lower($2)`
+	// Accept the same UUID forms as CreateAd. Cast only the validated value so
+	// an invalid caller matches no row and leaves any surrounding transaction usable.
+	const query = `
+		DELETE FROM ads
+		WHERE id = $1
+		  AND user_id = (CASE WHEN pg_input_is_valid($2, 'uuid') THEN $2 END)::uuid`
 
 	result, err := d.runner().ExecContext(ctx, query, int64(id), ownerID.String())
 	if err != nil {

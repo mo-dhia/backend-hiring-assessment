@@ -52,6 +52,9 @@ func TestDeleteAdByIDPostgres(t *testing.T) {
 	// Protect both another ad from this seller and an unrelated seller's ad.
 	assert.Equal(t, http.StatusOK, request(http.MethodGet, "/ads/1", ""))
 	assert.Equal(t, http.StatusOK, request(http.MethodGet, "/ads/2", ""))
+
+	// PostgreSQL accepts compact UUIDs on creation. The same caller can delete the ad.
+	assert.Equal(t, http.StatusNoContent, request(http.MethodDelete, "/ads/2", "bbbbbbbb000000000000000000000002"))
 }
 
 func TestConcurrentDeleteAdByIDPostgres(t *testing.T) {
@@ -87,6 +90,8 @@ func TestDeleteAdRollbackPostgres(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
 
+	// A malformed caller must not abort the surrounding transaction.
+	require.ErrorIs(t, tx.DeleteAdByID(ctx, 2, "bad-id"), adsdao.ErrNotFound)
 	require.NoError(t, tx.DeleteAdByID(ctx, 2, "bbbbbbbb-0000-0000-0000-000000000002"))
 	_, err = tx.GetAdByID(ctx, 2)
 	require.ErrorIs(t, err, adsdao.ErrNotFound)
