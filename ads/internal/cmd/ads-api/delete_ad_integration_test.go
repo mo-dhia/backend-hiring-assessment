@@ -96,7 +96,11 @@ func TestConcurrentDeleteAdByIDPostgres(t *testing.T) {
 			// The previous owner is visible to readers until this writer commits.
 			tx, err := control.Begin(ctx)
 			require.NoError(t, err)
-			defer func() { _ = tx.Rollback(context.Background()) }()
+			defer func() {
+				rollback, stop := context.WithTimeout(context.Background(), 5*time.Second)
+				defer stop()
+				_ = tx.Rollback(rollback)
+			}()
 			tag, err := tx.Exec(ctx, "UPDATE ads SET user_id = $1 WHERE id = 1", tc.owner)
 			require.NoError(t, err)
 			require.Equal(t, int64(1), tag.RowsAffected())
@@ -195,14 +199,22 @@ func newDeleteTestStore(t *testing.T, ctx context.Context) (*postgres.DAO, *pgx.
 	cfg.RuntimeParams["search_path"] = schema
 	conn, err := pgx.ConnectConfig(ctx, cfg)
 	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, conn.Close(context.Background())) })
-
 	_, err = conn.Exec(ctx, "CREATE SCHEMA "+schema)
-	require.NoError(t, err)
+	if err != nil {
+		_ = conn.Close(context.Background())
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, err := conn.Exec(cleanup, "DROP SCHEMA "+schema+" CASCADE")
+		assert.NoError(t, conn.Close(cleanup))
+
+		// A canceled lock query can invalidate the control connection.
+		// Drop only our successfully created schema using a fresh session.
+		drop, err := pgx.ConnectConfig(cleanup, cfg)
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, drop.Close(cleanup)) }()
+		_, err = drop.Exec(cleanup, "DROP SCHEMA "+schema+" CASCADE")
 		assert.NoError(t, err)
 	})
 
