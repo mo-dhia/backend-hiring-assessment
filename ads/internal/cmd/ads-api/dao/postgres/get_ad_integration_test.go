@@ -41,10 +41,11 @@ func TestGetAdByIDPostgres(t *testing.T) {
 	_, err = tx.ExecContext(ctx, string(schema))
 	require.NoError(t, err)
 
-	// A lookup stuck on zero returns a plausible 200.
+	// A lookup stuck on zero returns a plausible 200. A truncated 64-bit ID collides with 1.
 	_, err = tx.ExecContext(ctx, `INSERT INTO pg_temp.ads (id, title, price_cents, photo_url, user_id) VALUES
 		(0, 'chair', 100, '', '00000000-0000-0000-0000-000000000001'),
-		(1, 'sofa', 25000, '', '00000000-0000-0000-0000-000000000002')`)
+		(1, 'sofa', 25000, '', '00000000-0000-0000-0000-000000000002'),
+		(4294967297, 'bike', 5000, '', '00000000-0000-0000-0000-000000000003')`)
 	require.NoError(t, err)
 
 	router := adshttp.NewRouter(adshttp.Usecases{GetAd: usecase.NewGetAdByIDFunc(&DAO{tx: tx})})
@@ -55,6 +56,7 @@ func TestGetAdByIDPostgres(t *testing.T) {
 		title  string
 	}{
 		{"/ads/1", http.StatusOK, 1, "sofa"},
+		{"/ads/4294967297", http.StatusOK, 4294967297, "bike"},
 		{"/ads/101", http.StatusNotFound, 0, ""},
 		{"/ads/bad-id", http.StatusBadRequest, 0, ""},
 	} {
