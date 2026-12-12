@@ -23,9 +23,10 @@ import (
 )
 
 func TestDeleteAdByIDPostgres(t *testing.T) {
+	dsn := deleteTestDSN(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	store, _ := newDeleteTestStore(t, ctx)
+	store, _ := newDeleteTestStore(t, ctx, dsn)
 	router := adshttp.NewRouter(adshttp.Usecases{
 		DeleteAd: usecase.NewDeleteAdByIDFunc(store),
 		GetAd:    usecase.NewGetAdByIDFunc(store),
@@ -78,6 +79,7 @@ func TestDeleteAdByIDPostgres(t *testing.T) {
 }
 
 func TestConcurrentDeleteAdByIDPostgres(t *testing.T) {
+	dsn := deleteTestDSN(t)
 	const owner = "aaaaaaaa-0000-0000-0000-000000000001"
 	const other = "bbbbbbbb-0000-0000-0000-000000000002"
 	for _, tc := range []struct {
@@ -91,7 +93,7 @@ func TestConcurrentDeleteAdByIDPostgres(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			store, control := newDeleteTestStore(t, ctx)
+			store, control := newDeleteTestStore(t, ctx, dsn)
 			router := adshttp.NewRouter(adshttp.Usecases{DeleteAd: usecase.NewDeleteAdByIDFunc(store)})
 
 			// The previous owner is visible to readers until this writer commits.
@@ -170,9 +172,10 @@ func waitForBlockedDeletes(t *testing.T, ctx context.Context, tx pgx.Tx, results
 }
 
 func TestDeleteAdRollbackPostgres(t *testing.T) {
+	dsn := deleteTestDSN(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	store, _ := newDeleteTestStore(t, ctx)
+	store, _ := newDeleteTestStore(t, ctx, dsn)
 	tx, err := store.Begin(ctx)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
@@ -189,15 +192,19 @@ func TestDeleteAdRollbackPostgres(t *testing.T) {
 	assert.Equal(t, "sofa", ad.Title)
 }
 
-// Set ADS_TEST_DATABASE_URL to a test database that allows CREATE SCHEMA.
-// Writes must be visible across pooled connections, so each test owns one schema.
-func newDeleteTestStore(t *testing.T, ctx context.Context) (*postgres.DAO, *pgx.Conn) {
+// Check the DSN before registering subtests so the parent reports a skip too.
+func deleteTestDSN(t *testing.T) string {
 	t.Helper()
 	dsn := os.Getenv("ADS_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("set ADS_TEST_DATABASE_URL to run the PostgreSQL integration test")
 	}
+	return dsn
+}
 
+// Writes must be visible across pooled connections, so each test owns one schema.
+func newDeleteTestStore(t *testing.T, ctx context.Context, dsn string) (*postgres.DAO, *pgx.Conn) {
+	t.Helper()
 	schema := pgx.Identifier{"delete_ad_" + rand.Text()}.Sanitize()
 	cfg, err := pgx.ParseConfig(dsn)
 	require.NoError(t, err)
