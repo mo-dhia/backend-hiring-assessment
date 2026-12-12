@@ -58,7 +58,7 @@ func TestGetAdByIDPostgres(t *testing.T) {
 		{"/ads/1", http.StatusOK, 1, "sofa"},
 		{"/ads/4294967297", http.StatusOK, 4294967297, "bike"},
 		{"/ads/101", http.StatusNotFound, 0, ""},
-		{"/ads/bad-id", http.StatusBadRequest, 0, ""},
+		{"/ads/9223372036854775808", http.StatusBadRequest, 0, ""}, // One above the signed 64-bit maximum.
 	} {
 		t.Run("GET "+tc.path, func(t *testing.T) {
 			rec := httptest.NewRecorder()
