@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	adsdao "github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao"
 	mockdao "github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao/mock"
@@ -28,22 +27,23 @@ func TestGetAdByID(t *testing.T) {
 		assert.Equal(t, want, got)
 	})
 
-	t.Run("error no ad found", func(t *testing.T) {
+	t.Run("preserves the not found error", func(t *testing.T) {
 		m := mockdao.New(t)
-		m.On("GetAdByID", ctx, mock.Anything).Return(domain.Ad{}, adsdao.ErrNotFound)
+		id := domain.AdID(99)
+		m.On("GetAdByID", ctx, id).Return(domain.Ad{}, adsdao.ErrNotFound)
 
-		_, err := usecase.NewGetAdByIDFunc(m)(ctx, 99)
+		_, err := usecase.NewGetAdByIDFunc(m)(ctx, id)
 
-		require.Error(t, err)
 		assert.ErrorIs(t, err, adsdao.ErrNotFound)
 	})
 
-	t.Run("error from dao", func(t *testing.T) {
+	t.Run("preserves unexpected DAO errors", func(t *testing.T) {
 		m := mockdao.New(t)
+		id := domain.AdID(1)
 		dbErr := errors.New("connection reset")
-		m.On("GetAdByID", ctx, mock.Anything).Return(domain.Ad{}, dbErr)
+		m.On("GetAdByID", ctx, id).Return(domain.Ad{}, dbErr)
 
-		_, err := usecase.NewGetAdByIDFunc(m)(ctx, 1)
+		_, err := usecase.NewGetAdByIDFunc(m)(ctx, id)
 
 		assert.ErrorIs(t, err, dbErr)
 	})
