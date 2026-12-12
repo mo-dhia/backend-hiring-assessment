@@ -65,15 +65,17 @@ func TestDeleteAdUsesCallerFromContext(t *testing.T) {
 		received = owner
 		return nil
 	})
-	// Remove the raw header after RequireAuth records the caller in the context.
+	// A later header change must not override the caller recorded by RequireAuth.
 	auth := middleware.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.Header.Del("Authorization")
+		r.Header.Set("Authorization", "other")
 		handler.ServeHTTP(w, r)
 	}))
 	req := httptest.NewRequest(http.MethodDelete, "/ads/42", nil)
 	req.SetPathValue("adID", "42")
 	req.Header.Set("Authorization", "caller")
-	auth.ServeHTTP(httptest.NewRecorder(), req)
+	rec := httptest.NewRecorder()
+	auth.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusNoContent, rec.Code)
 
 	assert.Equal(t, domain.UserID("caller"), received)
 }
