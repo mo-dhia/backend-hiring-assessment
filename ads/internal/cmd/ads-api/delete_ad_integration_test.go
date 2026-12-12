@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	adsdao "github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao/postgres"
 	adshttp "github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/http"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/usecase"
@@ -51,6 +52,31 @@ func TestDeleteAdByIDPostgres(t *testing.T) {
 	// Protect both another ad from this seller and an unrelated seller's ad.
 	assert.Equal(t, http.StatusOK, request(http.MethodGet, "/ads/1", ""))
 	assert.Equal(t, http.StatusOK, request(http.MethodGet, "/ads/2", ""))
+}
+
+func TestConcurrentDeleteAdByIDPostgres(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	store := newDeleteTestStore(t, ctx)
+	router := adshttp.NewRouter(adshttp.Usecases{DeleteAd: usecase.NewDeleteAdByIDFunc(store)})
+
+	start := make(chan struct{})
+	results := make(chan int, 2)
+	for range 2 {
+		go func() {
+			req := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/ads/1", nil)
+			req.Header.Set("Authorization", "AAAAAAAA-0000-0000-0000-000000000001")
+			rec := httptest.NewRecorder()
+			<-start
+			router.ServeHTTP(rec, req)
+			results <- rec.Code
+		}()
+	}
+	close(start)
+
+	assert.ElementsMatch(t, []int{http.StatusNoContent, http.StatusNotFound}, []int{<-results, <-results})
+	_, err := store.GetAdByID(ctx, 1)
+	assert.ErrorIs(t, err, adsdao.ErrNotFound)
 }
 
 // Set ADS_TEST_DATABASE_URL to a test database that allows CREATE SCHEMA.
