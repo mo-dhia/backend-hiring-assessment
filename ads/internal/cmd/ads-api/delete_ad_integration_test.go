@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,21 +17,24 @@ import (
 	"github.com/stretchr/testify/require"
 	adsdao "github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao/postgres"
+	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/domain"
 	adshttp "github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/http"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/usecase"
 )
 
 func TestDeleteAdByIDPostgres(t *testing.T) {
+	dsn := deleteTestDSN(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	store := newDeleteTestStore(t, ctx)
+	store, _ := newDeleteTestStore(t, ctx, dsn)
 	router := adshttp.NewRouter(adshttp.Usecases{
 		DeleteAd: usecase.NewDeleteAdByIDFunc(store),
 		GetAd:    usecase.NewGetAdByIDFunc(store),
 	})
 	const owner = "aaaaaaaa-0000-0000-0000-000000000001"
 	const other = "bbbbbbbb-0000-0000-0000-000000000002"
-	const target = "/ads/4294967297"
+	const targetID domain.AdID = 4294967297
+	target := "/ads/" + targetID.String()
 
 	request := func(method, path, caller string) int {
 		req := httptest.NewRequestWithContext(ctx, method, path, nil)
@@ -41,52 +46,136 @@ func TestDeleteAdByIDPostgres(t *testing.T) {
 		return rec.Code
 	}
 
+	// Compare complete persisted rows, regardless of the order returned by SearchAds.
+	snapshot := func() map[domain.AdID]domain.Ad {
+		t.Helper()
+		ads, err := store.SearchAds(ctx, adsdao.SearchAdsRequest{})
+		require.NoError(t, err)
+		byID := make(map[domain.AdID]domain.Ad, len(ads))
+		for _, ad := range ads {
+			byID[ad.ID] = ad
+		}
+		return byID
+	}
+	want := snapshot()
+	require.Len(t, want, 3)
+	require.Contains(t, want, targetID)
+
 	require.Equal(t, http.StatusUnauthorized, request(http.MethodDelete, target, ""))
 	require.Equal(t, http.StatusNotFound, request(http.MethodDelete, target+"?user_id="+owner, other))
-	require.Equal(t, http.StatusNotFound, request(http.MethodDelete, target, "invalid-owner"))
 	require.Equal(t, http.StatusNotFound, request(http.MethodDelete, target, "\xff"))
-	require.Equal(t, http.StatusOK, request(http.MethodGet, target, ""))
+	require.Equal(t, want, snapshot(), "rejected requests must leave every ad unchanged")
 
 	require.Equal(t, http.StatusNoContent, request(http.MethodDelete, target, owner))
 	assert.Equal(t, http.StatusNotFound, request(http.MethodGet, target, ""))
 	assert.Equal(t, http.StatusNotFound, request(http.MethodDelete, target, owner))
-	// Protect both another ad from this seller and an unrelated seller's ad.
-	assert.Equal(t, http.StatusOK, request(http.MethodGet, "/ads/1", ""))
-	assert.Equal(t, http.StatusOK, request(http.MethodGet, "/ads/2", ""))
+	delete(want, targetID)
+	require.Equal(t, want, snapshot(), "only the requested ad should disappear")
 
 	// PostgreSQL accepts compact UUIDs on creation. The same caller can delete the ad.
 	assert.Equal(t, http.StatusNoContent, request(http.MethodDelete, "/ads/2", "bbbbbbbb000000000000000000000002"))
+	delete(want, 2)
+	assert.Equal(t, want, snapshot())
 }
 
 func TestConcurrentDeleteAdByIDPostgres(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	store := newDeleteTestStore(t, ctx)
-	router := adshttp.NewRouter(adshttp.Usecases{DeleteAd: usecase.NewDeleteAdByIDFunc(store)})
+	dsn := deleteTestDSN(t)
+	const owner = "aaaaaaaa-0000-0000-0000-000000000001"
+	const other = "bbbbbbbb-0000-0000-0000-000000000002"
+	for _, tc := range []struct {
+		name     string
+		newOwner string
+		want     []int
+	}{
+		{"one delete wins", owner, []int{http.StatusNoContent, http.StatusNotFound}},
+		{"former owner cannot delete after transfer", other, []int{http.StatusNotFound, http.StatusNotFound}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			store, control := newDeleteTestStore(t, ctx, dsn)
+			router := adshttp.NewRouter(adshttp.Usecases{DeleteAd: usecase.NewDeleteAdByIDFunc(store)})
 
-	start := make(chan struct{})
-	results := make(chan int, 2)
-	for range 2 {
-		go func() {
-			req := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/ads/1", nil)
-			req.Header.Set("Authorization", "AAAAAAAA-0000-0000-0000-000000000001")
-			rec := httptest.NewRecorder()
-			<-start
-			router.ServeHTTP(rec, req)
-			results <- rec.Code
-		}()
+			// The previous owner is visible to readers until this writer commits.
+			tx, err := control.Begin(ctx)
+			require.NoError(t, err)
+			var requests sync.WaitGroup
+			// On failure the deferred cancel runs first. Release the row lock and
+			// join both requests before the fixture closes the pool.
+			t.Cleanup(func() {
+				rollback, stop := context.WithTimeout(context.Background(), 5*time.Second)
+				defer stop()
+				_ = tx.Rollback(rollback)
+				requests.Wait()
+			})
+			tag, err := tx.Exec(ctx, "UPDATE ads SET user_id = $1 WHERE id = 1", tc.newOwner)
+			require.NoError(t, err)
+			require.Equal(t, int64(1), tag.RowsAffected())
+
+			results := make(chan int, 2)
+			for range 2 {
+				requests.Go(func() {
+					req := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/ads/1", nil)
+					req.Header.Set("Authorization", strings.ToUpper(owner))
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					results <- rec.Code
+				})
+			}
+
+			waitForBlockedDeletes(t, ctx, tx, results)
+			require.NoError(t, tx.Commit(ctx))
+			var got []int
+			for range 2 {
+				select {
+				case status := <-results:
+					got = append(got, status)
+				case <-ctx.Done():
+					t.Fatalf("DELETE requests did not finish after commit, received %v", got)
+				}
+			}
+			assert.ElementsMatch(t, tc.want, got)
+
+			ad, err := store.GetAdByID(ctx, 1)
+			if tc.newOwner == owner {
+				require.ErrorIs(t, err, adsdao.ErrNotFound)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.newOwner, ad.UserID.String())
+		})
 	}
-	close(start)
+}
 
-	assert.ElementsMatch(t, []int{http.StatusNoContent, http.StatusNotFound}, []int{<-results, <-results})
-	_, err := store.GetAdByID(ctx, 1)
-	assert.ErrorIs(t, err, adsdao.ErrNotFound)
+// Count distinct blocked sessions on this test's table. The second DELETE
+// can be queued behind the first one instead of waiting directly on our lock.
+func waitForBlockedDeletes(t *testing.T, ctx context.Context, tx pgx.Tx, results <-chan int) {
+	t.Helper()
+	const query = `
+		SELECT count(DISTINCT pid) FROM pg_locks
+		WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database())
+		  AND relation = 'ads'::regclass AND locktype = 'relation'
+		  AND pid <> pg_backend_pid() AND cardinality(pg_blocking_pids(pid)) > 0`
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	var waiting int
+	for waiting < 2 {
+		select {
+		case status := <-results:
+			t.Fatalf("DELETE returned %d before the writer committed", status)
+		case <-ctx.Done():
+			t.Fatalf("only %d of 2 DELETE requests blocked before the deadline", waiting)
+		case <-tick.C:
+			require.NoError(t, tx.QueryRow(ctx, query).Scan(&waiting), "last observed %d of 2 blocked requests", waiting)
+		}
+	}
 }
 
 func TestDeleteAdRollbackPostgres(t *testing.T) {
+	dsn := deleteTestDSN(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	store := newDeleteTestStore(t, ctx)
+	store, _ := newDeleteTestStore(t, ctx, dsn)
 	tx, err := store.Begin(ctx)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
@@ -103,29 +192,41 @@ func TestDeleteAdRollbackPostgres(t *testing.T) {
 	assert.Equal(t, "sofa", ad.Title)
 }
 
-// Set ADS_TEST_DATABASE_URL to a test database that allows CREATE SCHEMA.
-// Writes must be visible across pooled connections, so each test owns one schema.
-func newDeleteTestStore(t *testing.T, ctx context.Context) *postgres.DAO {
+// Check the DSN before registering subtests so the parent reports a skip too.
+func deleteTestDSN(t *testing.T) string {
 	t.Helper()
 	dsn := os.Getenv("ADS_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("set ADS_TEST_DATABASE_URL to run the PostgreSQL integration test")
 	}
+	return dsn
+}
 
+// Writes must be visible across pooled connections, so each test owns one schema.
+func newDeleteTestStore(t *testing.T, ctx context.Context, dsn string) (*postgres.DAO, *pgx.Conn) {
+	t.Helper()
 	schema := pgx.Identifier{"delete_ad_" + rand.Text()}.Sanitize()
 	cfg, err := pgx.ParseConfig(dsn)
 	require.NoError(t, err)
 	cfg.RuntimeParams["search_path"] = schema
 	conn, err := pgx.ConnectConfig(ctx, cfg)
 	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, conn.Close(context.Background())) })
-
 	_, err = conn.Exec(ctx, "CREATE SCHEMA "+schema)
-	require.NoError(t, err)
+	if err != nil {
+		_ = conn.Close(context.Background())
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, err := conn.Exec(cleanup, "DROP SCHEMA "+schema+" CASCADE")
+		assert.NoError(t, conn.Close(cleanup))
+
+		// A canceled lock query can invalidate the control connection.
+		// Drop only our successfully created schema using a fresh session.
+		drop, err := pgx.ConnectConfig(cleanup, cfg)
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, drop.Close(cleanup)) }()
+		_, err = drop.Exec(cleanup, "DROP SCHEMA "+schema+" CASCADE")
 		assert.NoError(t, err)
 	})
 
@@ -144,5 +245,5 @@ func newDeleteTestStore(t *testing.T, ctx context.Context) *postgres.DAO {
 	store, err := postgres.New(ctx, connStr)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, store.Close()) })
-	return store
+	return store, conn
 }
