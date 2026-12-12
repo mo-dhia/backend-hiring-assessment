@@ -1,8 +1,7 @@
-package postgres
+package main
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,8 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao/postgres"
 	adshttp "github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/http"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/usecase"
 )
@@ -26,29 +29,17 @@ func TestGetAdByIDPostgres(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	db, err := sql.Open("pgx", dsn)
-	require.NoError(t, err)
-	defer db.Close()
-	tx, err := db.BeginTx(ctx, nil)
-	require.NoError(t, err)
-	defer tx.Rollback()
 
-	// Run the real migration in this session's temporary schema, even on a seeded database.
-	_, err = tx.ExecContext(ctx, "SET LOCAL search_path = pg_temp")
-	require.NoError(t, err)
-	schema, err := os.ReadFile("migrations/001_create_tables.sql")
-	require.NoError(t, err)
-	_, err = tx.ExecContext(ctx, string(schema))
+	schema, err := os.ReadFile("dao/postgres/migrations/001_create_tables.sql")
 	require.NoError(t, err)
 
 	// A lookup stuck on zero returns a plausible 200. A truncated 64-bit ID collides with 1.
-	_, err = tx.ExecContext(ctx, `INSERT INTO pg_temp.ads (id, title, price_cents, photo_url, user_id) VALUES
+	const fixtures = `INSERT INTO pg_temp.ads (id, title, price_cents, photo_url, user_id) VALUES
 		(0, 'chair', 100, '', '00000000-0000-0000-0000-000000000001'),
 		(1, 'sofa', 25000, '', '00000000-0000-0000-0000-000000000002'),
-		(4294967297, 'bike', 5000, '', '00000000-0000-0000-0000-000000000003')`)
-	require.NoError(t, err)
+		(4294967297, 'bike', 5000, '', '00000000-0000-0000-0000-000000000003')`
+	router := newLookupRouter(t, ctx, dsn, string(schema)+"\n"+fixtures)
 
-	router := adshttp.NewRouter(adshttp.Usecases{GetAd: usecase.NewGetAdByIDFunc(&DAO{tx: tx})})
 	for _, tc := range []struct {
 		path   string
 		status int
@@ -77,10 +68,29 @@ func TestGetAdByIDPostgres(t *testing.T) {
 	}
 
 	t.Run("query failure returns 500", func(t *testing.T) {
-		_, err := tx.ExecContext(ctx, "DROP TABLE pg_temp.ads")
-		require.NoError(t, err)
+		// A separate session without the ads table produces a real PostgreSQL error.
+		router := newLookupRouter(t, ctx, dsn, "")
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/ads/1", nil))
 		assert.Equal(t, http.StatusInternalServerError, rec.Code)
 	})
+}
+
+// newLookupRouter gives each pooled connection its own temporary schema.
+// Closing the pool removes all fixtures, even if a request failed.
+func newLookupRouter(t *testing.T, ctx context.Context, dsn, setup string) http.Handler {
+	t.Helper()
+	cfg, err := pgx.ParseConfig(dsn)
+	require.NoError(t, err)
+	cfg.AfterConnect = func(ctx context.Context, conn *pgconn.PgConn) error {
+		return conn.Exec(ctx, "SET search_path = pg_temp;\n"+setup).Close()
+	}
+	connStr := stdlib.RegisterConnConfig(cfg)
+	t.Cleanup(func() { stdlib.UnregisterConnConfig(connStr) })
+
+	store, err := postgres.New(ctx, connStr)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+
+	return adshttp.NewRouter(adshttp.Usecases{GetAd: usecase.NewGetAdByIDFunc(store)})
 }
