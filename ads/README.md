@@ -18,7 +18,7 @@ this value. Keep the demo local because public reads expose owner IDs.
 | `500` | Unexpected storage failure. |
 
 All responses have an empty body. A repeated delete returns `404` and leaves
-the ad absent. A `404` alone cannot prove that another owner lost their ad.
+the ad absent. Another caller can receive the same status while the ad is still live.
 
 ## Try it locally
 
@@ -41,3 +41,40 @@ only the ID returned by that request. Expect `204` followed by `404`.
   done
 )
 ```
+
+## Run the tests
+
+From the repository root, run `go test -count=1 ./...` for the default suite.
+It checks routing, caller selection, signed IDs, UUID formats, SQL arguments,
+cancellation and error mapping. Without `ADS_TEST_DATABASE_URL`, database
+tests skip. Use `-v` to see the skip reason.
+
+For the full suite, use a disposable PostgreSQL database. These commands start
+only the database from [Compose](../docker-compose.yml). The tests run the Go
+handlers directly.
+
+```sh
+docker compose up -d --wait ads-database
+export ADS_TEST_DATABASE_URL='postgres://ads:ads@localhost:5432/ads?sslmode=disable'
+go test -race -shuffle=on -count=1 ./...
+go vet ./...
+```
+
+To repeat the [delete scenarios](internal/cmd/ads-api/delete_ad_integration_test.go)
+with the variable still set, run
+
+```sh
+go test -v -count=10 -run 'Delete.*Postgres' ./ads/internal/cmd/ads-api
+```
+
+| Scenario | What the test verifies |
+| --- | --- |
+| Rejection and retry | The stored rows remain unchanged after denied requests. Deletion removes only the requested ad. |
+| Concurrent deletes | Two database sessions wait on the same row. With the same owner, only one delete succeeds. After a transfer, both former-owner requests return 404 and the new owner keeps the ad. |
+| Rollback | Rejecting an invalid caller leaves the transaction usable. A subsequent delete is visible inside that transaction and rollback restores the row. |
+
+Each delete test creates a private schema, runs the table migration, then drops
+the schema during cleanup. Use a role with permission to create schemas and
+temporary tables. The concurrency test needs three connections to the same
+database and checks blocked sessions through `pg_locks` and `pg_blocking_pids`.
+A timeout means the test could not confirm both waits or complete the requests.
