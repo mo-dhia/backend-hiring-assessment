@@ -12,6 +12,8 @@ type Store interface {
 	CreateAd(ctx context.Context, req CreateAdRequest) (domain.AdID, error)
 	// GetAdByID returns a single ad, or ErrNotFound.
 	GetAdByID(ctx context.Context, id domain.AdID) (domain.Ad, error)
+	// DeleteAdByID removes the ad if both identifiers match, or returns ErrNotFound.
+	DeleteAdByID(ctx context.Context, id domain.AdID, ownerID domain.UserID) error
 	// SearchAds returns all ads matching the filters.
 	SearchAds(ctx context.Context, req SearchAdsRequest) ([]domain.Ad, error)
 }
@@ -49,7 +51,7 @@ type CreateAdRequest struct {
 }
 
 const (
-	// ErrNotFound is returned when no ad matches the requested identifier.
+	// ErrNotFound is returned when no ad matches the requested identifiers.
 	ErrNotFound sentinelError = "ad not found"
 	// ErrUnknownOwner is returned when an ad references a user that does not exist.
 	ErrUnknownOwner sentinelError = "unknown owner"
