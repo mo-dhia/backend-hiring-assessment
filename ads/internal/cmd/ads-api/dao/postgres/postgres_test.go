@@ -135,8 +135,18 @@ func TestGetAdByID(t *testing.T) {
 func TestDeleteAdByID(t *testing.T) {
 	const id domain.AdID = 4294967297
 	const owner domain.UserID = "00000000-0000-0000-0000-000000000001"
+	t.Run("rejects invalid owners before sending a query", func(t *testing.T) {
+		dao, _ := newMockDAO(t)
+		for _, invalid := range []domain.UserID{
+			"", "\xff", "bad\x00id", "Bearer " + owner,
+			"{" + owner, owner + "}", "0000-0000000-000000000000000000001",
+		} {
+			assert.ErrorIs(t, dao.DeleteAdByID(t.Context(), id, invalid), adsdao.ErrNotFound, "owner %q", invalid)
+		}
+	})
+
 	// Both predicates must apply to the same statement, even without a live database.
-	query := "^" + regexp.QuoteMeta("DELETE FROM ads WHERE id = $1 AND user_id = (CASE WHEN pg_input_is_valid($2, 'uuid') THEN $2 END)::uuid") + "$"
+	query := "^" + regexp.QuoteMeta("DELETE FROM ads WHERE id = $1 AND user_id = $2::uuid") + "$"
 
 	for _, tc := range []struct {
 		name string

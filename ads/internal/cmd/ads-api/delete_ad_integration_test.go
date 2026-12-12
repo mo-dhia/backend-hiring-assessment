@@ -44,6 +44,7 @@ func TestDeleteAdByIDPostgres(t *testing.T) {
 	require.Equal(t, http.StatusUnauthorized, request(http.MethodDelete, target, ""))
 	require.Equal(t, http.StatusNotFound, request(http.MethodDelete, target+"?user_id="+owner, other))
 	require.Equal(t, http.StatusNotFound, request(http.MethodDelete, target, "invalid-owner"))
+	require.Equal(t, http.StatusNotFound, request(http.MethodDelete, target, "\xff"))
 	require.Equal(t, http.StatusOK, request(http.MethodGet, target, ""))
 
 	require.Equal(t, http.StatusNoContent, request(http.MethodDelete, target, owner))
@@ -91,8 +92,8 @@ func TestDeleteAdRollbackPostgres(t *testing.T) {
 	defer func() { _ = tx.Rollback() }()
 
 	// A malformed caller must not abort the surrounding transaction.
-	require.ErrorIs(t, tx.DeleteAdByID(ctx, 2, "bad-id"), adsdao.ErrNotFound)
-	require.NoError(t, tx.DeleteAdByID(ctx, 2, "bbbbbbbb-0000-0000-0000-000000000002"))
+	require.ErrorIs(t, tx.DeleteAdByID(ctx, 2, "bad\x00id"), adsdao.ErrNotFound)
+	require.NoError(t, tx.DeleteAdByID(ctx, 2, "{bbbb-bbbb-0000-0000-0000-0000-0000-0002}"))
 	_, err = tx.GetAdByID(ctx, 2)
 	require.ErrorIs(t, err, adsdao.ErrNotFound)
 
@@ -102,8 +103,7 @@ func TestDeleteAdRollbackPostgres(t *testing.T) {
 	assert.Equal(t, "sofa", ad.Title)
 }
 
-// Set ADS_TEST_DATABASE_URL to a PostgreSQL 16+ test database that allows
-// CREATE SCHEMA. The delete query uses pg_input_is_valid, available since 16.
+// Set ADS_TEST_DATABASE_URL to a test database that allows CREATE SCHEMA.
 // Writes must be visible across pooled connections, so each test owns one schema.
 func newDeleteTestStore(t *testing.T, ctx context.Context) *postgres.DAO {
 	t.Helper()
