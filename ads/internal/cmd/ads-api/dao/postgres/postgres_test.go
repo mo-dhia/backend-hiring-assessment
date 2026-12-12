@@ -149,18 +149,22 @@ func TestDeleteAdByID(t *testing.T) {
 	query := "^" + regexp.QuoteMeta("DELETE FROM ads WHERE id = $1 AND user_id = $2::uuid") + "$"
 
 	for _, tc := range []struct {
-		name string
-		rows int64
-		want error
+		name  string
+		owner domain.UserID
+		rows  int64
+		want  error
 	}{
-		{"deleted the owned ad", 1, nil},
-		{"no ad matched both identifiers", 0, adsdao.ErrNotFound},
+		{"canonical UUID", owner, 1, nil},
+		{"compact UUID", "aaaaaaaa000000000000000000000001", 1, nil},
+		{"uppercase UUID", "AAAAAAAA-0000-0000-0000-000000000001", 1, nil},
+		{"braces and optional separators", "{aaaa-aaaa0000-0000-0000-0000-0000-0001}", 1, nil},
+		{"no ad matched both identifiers", owner, 0, adsdao.ErrNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dao, mock := newMockDAO(t)
-			mock.ExpectExec(query).WithArgs(int64(id), owner.String()).WillReturnResult(sqlmock.NewResult(0, tc.rows))
+			mock.ExpectExec(query).WithArgs(int64(id), tc.owner.String()).WillReturnResult(sqlmock.NewResult(0, tc.rows))
 
-			err := dao.DeleteAdByID(t.Context(), id, owner)
+			err := dao.DeleteAdByID(t.Context(), id, tc.owner)
 
 			assert.ErrorIs(t, err, tc.want)
 			require.NoError(t, mock.ExpectationsWereMet())
