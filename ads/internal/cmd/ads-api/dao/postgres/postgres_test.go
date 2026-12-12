@@ -156,6 +156,28 @@ func TestDeleteAdByID(t *testing.T) {
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
+
+	t.Run("preserves the execution error", func(t *testing.T) {
+		dao, mock := newMockDAO(t)
+		mock.ExpectExec(query).WithArgs(int64(id), owner.String()).WillReturnError(context.Canceled)
+
+		err := dao.DeleteAdByID(t.Context(), id, owner)
+
+		assert.ErrorIs(t, err, context.Canceled)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("a failed row count is not a missing ad", func(t *testing.T) {
+		dao, mock := newMockDAO(t)
+		countErr := errors.New("row count unavailable")
+		mock.ExpectExec(query).WithArgs(int64(id), owner.String()).WillReturnResult(sqlmock.NewErrorResult(countErr))
+
+		err := dao.DeleteAdByID(t.Context(), id, owner)
+
+		assert.ErrorIs(t, err, countErr)
+		assert.NotErrorIs(t, err, adsdao.ErrNotFound)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 }
 
 func TestCreateAd(t *testing.T) {
