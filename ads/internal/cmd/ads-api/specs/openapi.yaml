@@ -123,8 +123,9 @@ paths:
       security:
         - userID: []
       description: |
-        Supply the owner's UUID in the Authorization header. The operation
-        removes the ad permanently. Repeating a successful deletion returns 404.
+        Supply the owner's UUID in the Authorization header, using the same
+        format as for ad creation. The caller comes only from this header.
+        Deletion is permanent. Repeating a successful deletion returns 404.
       responses:
         "204":
           description: The ad was deleted. The response has no body.
@@ -133,7 +134,7 @@ paths:
         "401":
           description: The Authorization header is missing or blank.
         "404":
-          description: No ad matches both the requested ID and the caller.
+          description: No ad matches both the requested ID and the caller, including an invalid caller UUID.
         "500":
           description: Unexpected server error.
 
