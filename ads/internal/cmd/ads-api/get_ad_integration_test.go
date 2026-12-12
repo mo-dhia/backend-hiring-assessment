@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -34,35 +33,35 @@ func TestGetAdByIDPostgres(t *testing.T) {
 	require.NoError(t, err)
 
 	// A lookup stuck on zero returns a plausible 200. A truncated 64-bit ID collides with 1.
-	const fixtures = `INSERT INTO pg_temp.ads (id, title, price_cents, photo_url, user_id) VALUES
-		(0, 'chair', 100, '', '00000000-0000-0000-0000-000000000001'),
-		(1, 'sofa', 25000, '', '00000000-0000-0000-0000-000000000002'),
-		(4294967297, 'bike', 5000, '', '00000000-0000-0000-0000-000000000003')`
+	const fixtures = `INSERT INTO pg_temp.ads (id, title, price_cents, photo_url, user_id, created_at) VALUES
+		(0, 'chair', 100, '', '00000000-0000-0000-0000-000000000001', now()),
+		(1, 'sofa', 25000, 'https://example.com/sofa.jpg', '00000000-0000-0000-0000-000000000002', '2024-05-01 11:00:00+02'),
+		(4294967297, 'bike', 5000, 'https://example.com/bike.jpg', '00000000-0000-0000-0000-000000000003', '2024-06-01 10:00:00+00')`
 	router := newLookupRouter(t, ctx, dsn, string(schema)+"\n"+fixtures)
 
 	for _, tc := range []struct {
 		path   string
 		status int
-		id     int64
-		title  string
+		body   string
 	}{
-		{"/ads/1", http.StatusOK, 1, "sofa"},
-		{"/ads/4294967297", http.StatusOK, 4294967297, "bike"},
-		{"/ads/101", http.StatusNotFound, 0, ""},
-		{"/ads/9223372036854775808", http.StatusBadRequest, 0, ""}, // One above the signed 64-bit maximum.
+		{"/ads/1", http.StatusOK, `{
+			"id": 1, "title": "sofa", "price_cents": 25000, "photo_url": "https://example.com/sofa.jpg",
+			"user_id": "00000000-0000-0000-0000-000000000002", "created_at": "2024-05-01T09:00:00Z"
+		}`},
+		{"/ads/4294967297", http.StatusOK, `{
+			"id": 4294967297, "title": "bike", "price_cents": 5000, "photo_url": "https://example.com/bike.jpg",
+			"user_id": "00000000-0000-0000-0000-000000000003", "created_at": "2024-06-01T10:00:00Z"
+		}`},
+		{"/ads/101", http.StatusNotFound, ""},
+		{"/ads/9223372036854775808", http.StatusBadRequest, ""}, // One above the signed 64-bit maximum.
 	} {
 		t.Run("GET "+tc.path, func(t *testing.T) {
 			rec := httptest.NewRecorder()
 			router.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, tc.path, nil))
 			require.Equal(t, tc.status, rec.Code)
 			if tc.status == http.StatusOK {
-				var ad struct {
-					ID    int64  `json:"id"`
-					Title string `json:"title"`
-				}
-				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &ad))
-				assert.Equal(t, tc.id, ad.ID)
-				assert.Equal(t, tc.title, ad.Title)
+				assert.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+				assert.JSONEq(t, tc.body, rec.Body.String())
 			}
 		})
 	}
