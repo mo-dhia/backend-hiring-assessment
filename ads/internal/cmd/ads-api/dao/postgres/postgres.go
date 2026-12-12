@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -155,6 +157,42 @@ func (d *DAO) GetAdByID(ctx context.Context, id domain.AdID) (domain.Ad, error) 
 	}
 
 	return ad, nil
+}
+
+// PostgreSQL accepts optional hyphens between groups of four hex digits
+// and optional braces around the entire UUID.
+var uuidGroups = regexp.MustCompile(`^[[:xdigit:]]{4}(-?[[:xdigit:]]{4}){7}$`)
+
+func validOwnerUUID(raw string) bool {
+	if strings.HasPrefix(raw, "{") && strings.HasSuffix(raw, "}") {
+		raw = raw[1 : len(raw)-1]
+	}
+	return uuidGroups.MatchString(raw)
+}
+
+// DeleteAdByID deletes an ad only when it belongs to ownerID.
+func (d *DAO) DeleteAdByID(ctx context.Context, id domain.AdID, ownerID domain.UserID) error {
+	// PostgreSQL can reject invalid text bytes before executing SQL, which
+	// would abort a caller's transaction even if the query checked the UUID.
+	if !validOwnerUUID(ownerID.String()) {
+		return adsdao.ErrNotFound
+	}
+
+	const query = `DELETE FROM ads WHERE id = $1 AND user_id = $2::uuid`
+	result, err := d.runner().ExecContext(ctx, query, int64(id), ownerID.String())
+	if err != nil {
+		return fmt.Errorf("unable to delete ad: %w", err)
+	}
+
+	deleted, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("unable to count deleted ads: %w", err)
+	}
+	if deleted == 0 {
+		return adsdao.ErrNotFound
+	}
+
+	return nil
 }
 
 // CreateAd inserts an ad and returns its generated identifier.
