@@ -157,6 +157,27 @@ func (d *DAO) GetAdByID(ctx context.Context, id domain.AdID) (domain.Ad, error) 
 	return ad, nil
 }
 
+// DeleteAdByID deletes an ad only when it belongs to ownerID.
+func (d *DAO) DeleteAdByID(ctx context.Context, id domain.AdID, ownerID domain.UserID) error {
+	// Match the canonical UUID text so an unrecognized caller ID cannot cause a UUID cast error.
+	const query = `DELETE FROM ads WHERE id = $1 AND user_id::text = lower($2)`
+
+	result, err := d.runner().ExecContext(ctx, query, int64(id), ownerID.String())
+	if err != nil {
+		return fmt.Errorf("unable to delete ad: %w", err)
+	}
+
+	deleted, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("unable to count deleted ads: %w", err)
+	}
+	if deleted == 0 {
+		return adsdao.ErrNotFound
+	}
+
+	return nil
+}
+
 // CreateAd inserts an ad and returns its generated identifier.
 func (d *DAO) CreateAd(ctx context.Context, req adsdao.CreateAdRequest) (domain.AdID, error) {
 	const query = `

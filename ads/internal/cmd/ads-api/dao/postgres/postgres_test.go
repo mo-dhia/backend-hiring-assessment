@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"regexp"
 	"testing"
 	"time"
 
@@ -126,6 +127,32 @@ func TestGetAdByID(t *testing.T) {
 
 			assert.ErrorIs(t, err, queryErr)
 			assert.NotErrorIs(t, err, adsdao.ErrNotFound)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestDeleteAdByID(t *testing.T) {
+	const id domain.AdID = 4294967297
+	const owner domain.UserID = "00000000-0000-0000-0000-000000000001"
+	// Both predicates must apply to the same statement, even without a live database.
+	query := "^" + regexp.QuoteMeta("DELETE FROM ads WHERE id = $1 AND user_id::text = lower($2)") + "$"
+
+	for _, tc := range []struct {
+		name string
+		rows int64
+		want error
+	}{
+		{"deleted the owned ad", 1, nil},
+		{"no ad matched both identifiers", 0, adsdao.ErrNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dao, mock := newMockDAO(t)
+			mock.ExpectExec(query).WithArgs(int64(id), owner.String()).WillReturnResult(sqlmock.NewResult(0, tc.rows))
+
+			err := dao.DeleteAdByID(t.Context(), id, owner)
+
+			assert.ErrorIs(t, err, tc.want)
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
