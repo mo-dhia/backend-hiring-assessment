@@ -1,0 +1,58 @@
+package http
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	adsdao "github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao"
+	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/domain"
+)
+
+func TestHandlerDeleteAd(t *testing.T) {
+	t.Run("deletes only for the authenticated caller", func(t *testing.T) {
+		calls := 0
+		router := NewRouter(Usecases{DeleteAd: func(ctx context.Context, id domain.AdID, owner domain.UserID) error {
+			calls++
+			assert.Equal(t, domain.AdID(4294967297), id)
+			assert.Equal(t, domain.UserID("caller"), owner)
+			return nil
+		}})
+
+		req := httptest.NewRequest(http.MethodDelete, "/ads/4294967297?user_id=other", strings.NewReader(`{"user_id":"other"}`))
+		req.Header.Set("Authorization", " caller ")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		assert.Equal(t, 1, calls)
+		assert.Equal(t, http.StatusNoContent, rec.Code)
+		assert.Empty(t, rec.Body.String())
+	})
+
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status int
+	}{
+		{"missing or foreign ad", fmt.Errorf("delete: %w", adsdao.ErrNotFound), http.StatusNotFound},
+		{"database failure", errors.New("internal database details"), http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := NewRouter(Usecases{DeleteAd: func(context.Context, domain.AdID, domain.UserID) error {
+				return tc.err
+			}})
+			req := httptest.NewRequest(http.MethodDelete, "/ads/42", nil)
+			req.Header.Set("Authorization", "caller")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			assert.Equal(t, tc.status, rec.Code)
+			assert.Empty(t, rec.Body.String())
+		})
+	}
+}
