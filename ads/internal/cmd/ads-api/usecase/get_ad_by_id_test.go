@@ -18,7 +18,7 @@ func TestGetAdByID(t *testing.T) {
 	t.Run("returns the requested ad", func(t *testing.T) {
 		m := mockdao.New(t)
 		want := domain.Ad{ID: 42, Title: "bike", Price: 5000, UserID: "user-1"}
-		m.On("GetAdByID", ctx, want.ID).Return(want, nil)
+		m.On("GetAdByID", ctx, want.ID).Return(want, nil).Once()
 
 		got, err := usecase.NewGetAdByIDFunc(m)(ctx, want.ID)
 
@@ -29,7 +29,7 @@ func TestGetAdByID(t *testing.T) {
 	t.Run("preserves the not found error", func(t *testing.T) {
 		m := mockdao.New(t)
 		id := domain.AdID(99)
-		m.On("GetAdByID", ctx, id).Return(domain.Ad{}, adsdao.ErrNotFound)
+		m.On("GetAdByID", ctx, id).Return(domain.Ad{}, adsdao.ErrNotFound).Once()
 
 		_, err := usecase.NewGetAdByIDFunc(m)(ctx, id)
 
@@ -40,7 +40,7 @@ func TestGetAdByID(t *testing.T) {
 		m := mockdao.New(t)
 		id := domain.AdID(1)
 		dbErr := errors.New("connection reset")
-		m.On("GetAdByID", ctx, id).Return(domain.Ad{}, dbErr)
+		m.On("GetAdByID", ctx, id).Return(domain.Ad{}, dbErr).Once()
 
 		_, err := usecase.NewGetAdByIDFunc(m)(ctx, id)
 
