@@ -9,7 +9,11 @@ delete waits for a row lock, the former owner cannot remove the transferred ad.
 
 The [OpenAPI contract](internal/cmd/ads-api/specs/openapi.yaml) describes the
 request. Use the sample's raw owner UUID in `Authorization`. The sample trusts
-this value. Keep the demo local because public reads expose owner IDs.
+this value, and public reads expose owner IDs.
+
+> **Run the examples on an isolated host.** Compose publishes API port 8080
+> and database port 5432 without specifying a host address. The loopback URL
+> in the example only controls where curl connects. See [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/#setting-the-default-bind-address-for-containers).
 
 | Status | Meaning |
 | --- | --- |
