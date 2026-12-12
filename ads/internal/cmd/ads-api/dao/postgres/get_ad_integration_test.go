@@ -75,4 +75,12 @@ func TestGetAdByIDPostgres(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("query failure returns 500", func(t *testing.T) {
+		_, err := tx.ExecContext(ctx, "DROP TABLE pg_temp.ads")
+		require.NoError(t, err)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/ads/1", nil))
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	})
 }
