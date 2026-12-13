@@ -11,6 +11,7 @@ import (
 type Usecases struct {
 	ListAds  usecase.ListAdsFunc
 	GetAd    usecase.GetAdByIDFunc
+	DeleteAd usecase.DeleteAdByIDFunc
 	CreateAd usecase.CreateAdFunc
 }
 
@@ -20,6 +21,7 @@ func NewRouter(usecases Usecases) http.Handler {
 
 	mux.Handle("GET /ads", handlerListAds(usecases.ListAds))
 	mux.Handle("GET /ads/{adID}", handlerGetAd(usecases.GetAd))
+	mux.Handle("DELETE /ads/{adID}", middleware.RequireAuth(handlerDeleteAd(usecases.DeleteAd)))
 	mux.Handle("POST /ads", middleware.RequireAuth(handlerCreateAd(usecases.CreateAd)))
 	mux.Handle("POST /ads/import", middleware.RequireAuth(handlerImportAds(usecases.CreateAd)))
 
