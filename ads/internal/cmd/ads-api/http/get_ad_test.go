@@ -24,7 +24,7 @@ func newGetAdServer(fn usecase.GetAdByIDFunc) *httptest.Server {
 }
 
 func TestHandlerGetAd(t *testing.T) {
-	createdAt := time.Date(2024, 1, 15, 10, 0, 0, 0, time.UTC)
+	createdAt := time.Date(2024, 1, 15, 12, 0, 0, 0, time.FixedZone("UTC+2", 2*60*60))
 
 	t.Run("returns 200 with ad JSON on success", func(t *testing.T) {
 		ad := domain.Ad{
@@ -54,7 +54,7 @@ func TestHandlerGetAd(t *testing.T) {
 		assert.Equal(t, int64(15000), got.PriceCents)
 		assert.Equal(t, "https://example.com/bike.jpg", got.PhotoURL)
 		assert.Equal(t, "user-1", got.UserID)
-		assert.Equal(t, createdAt, got.CreatedAt)
+		assert.Equal(t, createdAt.UTC(), got.CreatedAt)
 	})
 
 	t.Run("rejects invalid ad IDs before lookup", func(t *testing.T) {
@@ -96,19 +96,20 @@ func TestHandlerGetAd(t *testing.T) {
 		assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
 	})
 
-	t.Run("passes the correct ad ID to the usecase", func(t *testing.T) {
+	t.Run("passes the full ID and request cancellation to the use case", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 		var receivedID domain.AdID
-		srv := newGetAdServer(func(_ context.Context, id domain.AdID) (domain.Ad, error) {
+		router := NewRouter(Usecases{GetAd: func(got context.Context, id domain.AdID) (domain.Ad, error) {
 			receivedID = id
-			return domain.Ad{ID: id}, nil
-		})
-		defer srv.Close()
+			require.NoError(t, got.Err())
+			cancel()
+			assert.ErrorIs(t, got.Err(), context.Canceled)
+			return domain.Ad{}, got.Err()
+		}})
 
-		resp, err := http.Get(srv.URL + "/ads/7")
-		require.NoError(t, err)
-		defer resp.Body.Close()
-
-		assert.Equal(t, http.StatusOK, resp.StatusCode)
-		assert.Equal(t, domain.AdID(7), receivedID)
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/ads/4294967297", nil)
+		router.ServeHTTP(httptest.NewRecorder(), req)
+		assert.Equal(t, domain.AdID(4294967297), receivedID)
 	})
 }
