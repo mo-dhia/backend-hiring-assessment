@@ -19,11 +19,12 @@ type Config struct {
 
 // Load reads the configuration from the environment.
 func Load() Config {
+	timeout, _ := time.ParseDuration(os.Getenv("IDENTITY_TIMEOUT"))
 	return Config{
 		HTTPAddr:        text("HTTP_ADDR", ":8080"),
 		DatabaseURL:     text("DATABASE_URL", "postgres://ads:ads@localhost:5432/ads?sslmode=disable"),
 		IdentityURL:     text("IDENTITY_URL", "http://localhost:8081"),
-		IdentityTimeout: duration("IDENTITY_TIMEOUT", 2*time.Second),
+		IdentityTimeout: identityTimeout(timeout),
 	}
 }
 
@@ -35,11 +36,10 @@ func text(name, fallback string) string {
 	return fallback
 }
 
-func duration(name string, fallback time.Duration) time.Duration {
-	value, err := time.ParseDuration(os.Getenv(name))
-	if err != nil {
-		return fallback
+// Keep the optional lookup within the server's five-second shutdown window.
+func identityTimeout(timeout time.Duration) time.Duration {
+	if timeout <= 0 {
+		return 250 * time.Millisecond
 	}
-
-	return value
+	return min(timeout, 2*time.Second)
 }
