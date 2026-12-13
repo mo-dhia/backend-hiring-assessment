@@ -104,8 +104,9 @@ the ad absent. Another caller can receive the same status while the ad is still 
 
 ## Try it locally
 
-Build from a clean checkout on an isolated host. The sample Dockerfile copies
-the build context into the image, including any local files in that context.
+Build from a clean checkout on an isolated host. The shared build rules admit
+module files and non-test Go sources under `ads/`, `common/` and `users/`. Keep
+local Go files out of those directories when building images.
 
 From the repository root, run `docker compose up -d --build --wait` to build
 the [sample stack](../README.md#launching-the-stack) and wait for its health checks.
@@ -172,11 +173,13 @@ also exercise cancellation, capacity, recovery and timeout boundaries without
 requiring a separately running user service. Allow spare connections
 for PostgreSQL cancellation and cleanup.
 
+`TestShutdownDrainsActiveRequest` holds a real HTTP request open for 3.5 seconds
+once the listener closes and checks that the client receives the response.
 On Unix, `TestShutdownDuringUsernameWarning` sends SIGTERM to an isolated
 child process while a seller warning holds the logger. The child must
 complete graceful shutdown before the test releases the writer.
-`TestAcceptDuringBlockedWarning` injects a temporary listener error and checks
-that a new request succeeds, shutdown completes and the diagnostic arrives
+`TestAcceptDuringBlockedWarning` injects two temporary listener errors and checks
+that a new request succeeds, shutdown completes and the first diagnostic arrives
 intact after release. `TestServerErrorLog` checks buffer reuse, overlapping
 writes and recovery.
 
@@ -192,7 +195,10 @@ If you started the database only for these tests, stop it with
 
 The [Go and PostgreSQL job](../.github/workflows/ci.yml) runs on pull requests
 and pushes to `main`. It checks modules and formatting, runs `go vet`, builds
-without cgo and tests the result checker. It then runs the Go race suite
+without cgo and tests the result checker. A scratch Docker build checks that
+only the module files and non-test Go sources reach the image, even when
+local notes and environment files are present. CI compiles both services
+from those files. The job runs the Go race suite
 against a disposable PostgreSQL 16 service. The test role can create schemas
 and temporary tables. The job verifies that the role has no superuser
 privileges, no delete fixtures remain and `go.mod` and `go.sum` are unchanged.

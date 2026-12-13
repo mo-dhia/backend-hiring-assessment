@@ -25,8 +25,12 @@ The API needs an up-and-running postgres database, which can be launched via the
 docker compose up -d --build --wait
 ```
 
-Use a clean checkout on an isolated host. Compose starts the ads API, PostgreSQL
-and the sample user service. A fresh database loads the schema and seed ads.
+Use a clean checkout on an isolated host. Both images copy the module files and
+non-test Go sources under `ads/`, `common/` and `users/`. Local Go files there
+can enter the images even if Git ignores them.
+
+Compose starts the ads API, PostgreSQL and the sample user service.
+A fresh database loads the schema and seed ads.
 The user service is internal to Compose. The sample exposes ports 8080 and 5432
 on the host and trusts caller-supplied user IDs.
 
