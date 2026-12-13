@@ -3,7 +3,7 @@ openapi: "3.0.3"
 info:
   title: Ads API
   description: List, read, create, and delete classified ads.
-  version: "1.1.0"
+  version: "1.2.0"
 
 servers:
   - url: http://localhost:8080
@@ -104,11 +104,11 @@ paths:
       tags: [ads]
       responses:
         "200":
-          description: The requested ad.
+          description: The requested ad, including a nullable seller username.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Ad"
+                $ref: "#/components/schemas/AdDetail"
         "400":
           description: adID is not a valid integer.
         "404":
@@ -183,6 +183,21 @@ components:
           type: string
           format: date-time
           example: "2024-01-15T10:00:00Z"
+
+    AdDetail:
+      allOf:
+        - $ref: "#/components/schemas/Ad"
+        - type: object
+          required: [username]
+          properties:
+            username:
+              type: string
+              nullable: true
+              description: |
+                The nickname returned for the stored user_id. Null when the
+                seller is missing, the response is invalid, the lookup fails
+                or the service has reached its concurrent lookup limit.
+              example: alice
 
     ListAdsResponse:
       type: object

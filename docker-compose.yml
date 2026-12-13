@@ -5,6 +5,8 @@ services:
       dockerfile: ads/internal/cmd/ads-api/Dockerfile
     environment:
       HTTP_ADDR: ":8080"
+      IDENTITY_URL: http://users-api:8081
+      IDENTITY_TIMEOUT: "${IDENTITY_TIMEOUT:-250ms}"
       DATABASE_URL: postgres://ads:ads@ads-database:5432/ads?sslmode=disable
     ports:
       - "8080:8080"
@@ -33,17 +35,14 @@ services:
       timeout: 2s
       retries: 20
 
-
-#  users-api:
-#    build:
-#      context: .
-#      dockerfile: users/internal/cmd/users-api/Dockerfile
-#    environment:
-#      HTTP_ADDR: ":8081"
-#    ports:
-#      - "8081:8081"
-#    healthcheck:
-#      test: ["CMD", "wget", "--quiet", "--spider", "http://localhost:8081/health"]
-#      interval: 2s
-#      timeout: 2s
-#      retries: 20
+  users-api:
+    build:
+      context: .
+      dockerfile: users/internal/cmd/users-api/Dockerfile
+    environment:
+      HTTP_ADDR: ":8081"
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--spider", "http://localhost:8081/health"]
+      interval: 2s
+      timeout: 2s
+      retries: 20

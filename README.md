@@ -22,10 +22,13 @@ The API needs an up-and-running postgres database, which can be launched via the
 ## Launching the stack
 
 ```bash
-docker compose up -d
+docker compose up -d --build --wait
 ```
 
-This starts PostgreSQL with the schema and seed data already applied, as well as the `ads` api.
+Use a clean checkout on an isolated host. Compose starts the ads API, PostgreSQL
+and the sample user service. A fresh database loads the schema and seed ads.
+The user service is internal to Compose. The sample exposes ports 8080 and 5432
+on the host and trusts caller-supplied user IDs.
 
 ## Model
 
@@ -38,7 +41,7 @@ There are 2 entities in this sample:
 | Method | Path          | Auth | Description                                                                       |
 |--------|---------------|------|-----------------------------------------------------------------------------------|
 | `POST` | `/ads`        | yes | Create an ad                                                                      |
-| `GET` | `/ads/{id}`   | no | Get a single ad                                                                   |
+| `GET` | `/ads/{id}`   | no | [Get an ad and its seller’s username](ads/README.md#looking-up-an-ad) |
 | `DELETE` | `/ads/{id}` | yes | [Permanently delete an ad owned by the caller](ads/README.md#deleting-an-ad) |
 | `GET` | `/ads`        | no | List ads (filterable by `title`, `user_id`, `min_price_cents`, `max_price_cents`) |
 | `POST` | `/ads/import` | yes | Bulk ad import                                                                    |
