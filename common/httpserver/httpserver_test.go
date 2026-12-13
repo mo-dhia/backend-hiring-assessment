@@ -210,3 +210,57 @@ func TestAcceptDuringBlockedWarning(t *testing.T) {
 	require.Equal(t, 1, strings.Count(sink.String(), "http: Accept error:"))
 	require.True(t, strings.HasSuffix(sink.String(), want), "incomplete accept diagnostic: %q", sink.String())
 }
+
+func TestShutdownDrainsActiveRequest(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	started, release := make(chan struct{}), make(chan struct{})
+	finish := sync.OnceFunc(func() { close(release) })
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	closed, stopped := make(chan error, 1), make(chan error, 1)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	defer listener.Close()
+	defer cancel()
+	defer finish()
+	addr := listener.Addr().String()
+	workers.Go(func() {
+		stopped <- run(ctx, addr, handler, func(s *http.Server) error {
+			err := s.Serve(listener)
+			closed <- err
+			return err
+		})
+	})
+	workers.Go(func() {
+		client := http.Client{Timeout: 9 * time.Second}
+		resp, err := client.Get("http://" + addr)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Errorf("unexpected response: %s", resp.Status)
+		}
+	})
+
+	await(t, started, "handler did not start")
+	cancel()
+	require.ErrorIs(t, await(t, closed, "listener did not close"), http.ErrServerClosed)
+	// Keep the handler active beyond three seconds of the five-second grace
+	// period. Leave room for net/http to observe the completed request.
+	select {
+	case err := <-stopped:
+		t.Fatalf("shutdown returned while the handler was active: %v", err)
+	case <-time.After(3500 * time.Millisecond):
+	}
+	finish()
+	require.NoError(t, await(t, stopped, "shutdown did not finish"))
+}
