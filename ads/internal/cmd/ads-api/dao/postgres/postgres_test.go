@@ -112,19 +112,23 @@ func TestGetAdByID(t *testing.T) {
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
-	t.Run("returns error on query failure", func(t *testing.T) {
-		dao, mock := newMockDAO(t)
-		boom := errors.New("connection reset")
-		mock.ExpectQuery("SELECT").
-			WithArgs(int64(1)).
-			WillReturnError(boom)
+	for name, queryErr := range map[string]error{
+		"connection failure": errors.New("connection reset"),
+		"missing table":      &pgconn.PgError{Code: "42P01", Message: "relation does not exist"},
+	} {
+		t.Run("preserves query error on "+name, func(t *testing.T) {
+			dao, mock := newMockDAO(t)
+			mock.ExpectQuery("SELECT").
+				WithArgs(int64(1)).
+				WillReturnError(queryErr)
 
-		_, err := dao.GetAdByID(ctx, 1)
+			_, err := dao.GetAdByID(ctx, 1)
 
-		require.Error(t, err)
-		assert.ErrorIs(t, err, boom)
-		require.NoError(t, mock.ExpectationsWereMet())
-	})
+			assert.ErrorIs(t, err, queryErr)
+			assert.NotErrorIs(t, err, adsdao.ErrNotFound)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }
 
 func TestCreateAd(t *testing.T) {

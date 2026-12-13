@@ -15,36 +15,41 @@ import (
 )
 
 func TestGetAdByID(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
+	// Distinct cancelable contexts can compare equal under testify's deep comparison.
+	caller := mock.MatchedBy(func(got context.Context) bool { return got == ctx })
 
-	t.Run("nominal", func(t *testing.T) {
+	t.Run("returns the requested ad", func(t *testing.T) {
 		m := mockdao.New(t)
 		want := domain.Ad{ID: 42, Title: "bike", Price: 5000, UserID: "user-1"}
-		m.On("GetAdByID", ctx, mock.Anything).Return(want, nil)
+		m.On("GetAdByID", caller, want.ID).Return(want, nil).Once()
 
-		got, err := usecase.NewGetAdByIDFunc(m)(ctx, 42)
+		got, err := usecase.NewGetAdByIDFunc(m)(ctx, want.ID)
 
 		require.NoError(t, err)
 		assert.Equal(t, want, got)
 	})
 
-	t.Run("error no ad found", func(t *testing.T) {
+	t.Run("preserves the not found error", func(t *testing.T) {
 		m := mockdao.New(t)
-		m.On("GetAdByID", ctx, mock.Anything).Return(domain.Ad{}, adsdao.ErrNotFound)
+		id := domain.AdID(99)
+		m.On("GetAdByID", caller, id).Return(domain.Ad{}, adsdao.ErrNotFound).Once()
 
-		_, err := usecase.NewGetAdByIDFunc(m)(ctx, 99)
+		_, err := usecase.NewGetAdByIDFunc(m)(ctx, id)
 
-		require.Error(t, err)
 		assert.ErrorIs(t, err, adsdao.ErrNotFound)
+		assert.ErrorContains(t, err, id.String())
 	})
 
-	t.Run("error from dao", func(t *testing.T) {
+	t.Run("preserves unexpected DAO errors", func(t *testing.T) {
 		m := mockdao.New(t)
+		id := domain.AdID(7301)
 		dbErr := errors.New("connection reset")
-		m.On("GetAdByID", ctx, mock.Anything).Return(domain.Ad{}, dbErr)
+		m.On("GetAdByID", caller, id).Return(domain.Ad{}, dbErr).Once()
 
-		_, err := usecase.NewGetAdByIDFunc(m)(ctx, 1)
+		_, err := usecase.NewGetAdByIDFunc(m)(ctx, id)
 
 		assert.ErrorIs(t, err, dbErr)
+		assert.ErrorContains(t, err, id.String())
 	})
 }
