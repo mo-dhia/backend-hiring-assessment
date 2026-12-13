@@ -60,9 +60,13 @@ shutdown can cause warnings to be lost.
 The ads health check stays green during identity outages.
 
 On SIGINT or SIGTERM, both APIs start their five-second shutdown window
-without writing a `shutting down` message. This lets active requests finish
-even if a seller warning is stuck writing to stderr. A blocked sink can
-still delay startup, panic reports or error logs after a failed shutdown.
+without writing a `shutting down` message. Go reports temporary accept errors
+before retrying a connection. Both servers send those reports asynchronously
+so a blocked warning on stderr cannot stall retries or hold up shutdown.
+Each server allows one `net/http` diagnostic in flight. It drops overlapping
+messages, including reports of recovered panics, and can lose the last message
+on exit. A stalled writer can hold one goroutine per server. Startup logs
+and errors during shutdown or database close can still block.
 
 When stopping the sample stack after a burst, stop the ads API first so its
 connections close. An unused connection to the sample user service can take
@@ -171,6 +175,10 @@ for PostgreSQL cancellation and cleanup.
 On Unix, `TestShutdownDuringUsernameWarning` sends SIGTERM to an isolated
 child process while a seller warning holds the logger. The child must
 complete graceful shutdown before the test releases the writer.
+`TestAcceptDuringBlockedWarning` injects a temporary listener error and checks
+that a new request succeeds, shutdown completes and the diagnostic arrives
+intact after release. `TestServerErrorLog` checks buffer reuse, overlapping
+writes and recovery.
 
 The concurrency test assumes PostgreSQL's default
 `READ COMMITTED` isolation and needs three simultaneous connections. It
