@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -41,13 +42,12 @@ func TestHandlerListAds(t *testing.T) {
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
 		assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
 
-		var got listAdsResponse
-		require.NoError(t, json.NewDecoder(resp.Body).Decode(&got))
-		require.Len(t, got.Ads, 2)
-		assert.Equal(t, int64(1), got.Ads[0].ID)
-		assert.Equal(t, "bike", got.Ads[0].Title)
-		assert.Equal(t, int64(5000), got.Ads[0].PriceCents)
-		assert.Equal(t, int64(2), got.Ads[1].ID)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"ads":[
+			{"id":1,"title":"bike","price_cents":5000,"photo_url":"https://example.com/bike.jpg","user_id":"user-1","created_at":"2024-03-01T12:00:00Z"},
+			{"id":2,"title":"scooter","price_cents":12000,"photo_url":"https://example.com/scooter.jpg","user_id":"user-2","created_at":"2024-03-01T12:00:00Z"}
+		]}`, string(body))
 	})
 
 	t.Run("returns 200 with empty ads array when no results", func(t *testing.T) {
