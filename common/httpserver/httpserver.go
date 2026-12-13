@@ -36,7 +36,7 @@ func Run(ctx context.Context, addr string, handler http.Handler) error {
 
 		return nil
 	case <-ctx.Done():
-		slog.Info("shutting down")
+		// A blocked log writer must not delay the start of graceful shutdown.
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
