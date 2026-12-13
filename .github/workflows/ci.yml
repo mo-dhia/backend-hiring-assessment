@@ -56,6 +56,43 @@ jobs:
       - name: Test the result checker
         run: cd .github/ci && python3 -B -m unittest -v
 
+      - name: Check the Docker build context
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          mkdir "$tmp/context"
+          git archive HEAD | tar -x -C "$tmp/context"
+          # Include local-only files that a clean CI checkout would never contain.
+          mkdir "$tmp/context"/{.git,private}
+          touch "$tmp/context"/{.git/config,.env,private/notes.md,private/local.go}
+          touch "$tmp/context"/{ads,common,users}/.env.local
+          # An include for Go files can also match a directory at any depth.
+          shopt -s globstar
+          for dir in "$tmp/context"/{ads,common,users}/**/; do
+            mkdir "$dir/cache.go"
+            touch "$dir/cache.go"/{.env,x.go}
+          done
+          docker compose config --format json > "$tmp/compose.json"
+          for api in ads users; do
+            file="$api/internal/cmd/$api-api/Dockerfile"
+            jq -e --arg name "$api-api" --arg root "$PWD" --arg file "$file" '
+              .services[$name].build | .context == $root and .dockerfile == $file
+            ' "$tmp/compose.json"
+            test -f "$tmp/context/$file"
+            test ! -e "$tmp/context/$file.dockerignore"
+            test ! -L "$tmp/context/$file.dockerignore"
+          done
+          git ls-files -- go.mod go.sum 'ads/*.go' 'common/*.go' 'users/*.go' ':!*_test.go' > "$tmp/expected"
+          docker build -f - --output "type=local,dest=$tmp/src" "$tmp/context" <<'EOF_BUILD'
+          FROM scratch
+          COPY . /
+          EOF_BUILD
+          find "$tmp/src" ! -type d -printf '%P\n' | LC_ALL=C sort > "$tmp/actual"
+          diff -u "$tmp/expected" "$tmp/actual"
+          cd "$tmp/src"
+          CGO_ENABLED=0 go build -mod=readonly ./ads/internal/cmd/ads-api ./users/internal/cmd/users-api
+          echo 'Verified the shared build context and compiled both APIs from its files.'
+
       - name: Prepare the disposable database
         id: database
         env:

@@ -1,0 +1,10 @@
+# Both API images build from the module root.
+**
+!go.mod
+!go.sum
+!ads/**/*.go
+!common/**/*.go
+!users/**/*.go
+**/*_test.go
+# A directory ending in .go must not expose its contents.
+**/*.go/**

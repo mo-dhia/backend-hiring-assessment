@@ -4,7 +4,77 @@
 
 `GET /ads/{adID}` passes the signed 64-bit ID to a single primary-key lookup.
 It returns the matching ad with a UTC timestamp, `400` for an invalid ID,
-`404` for a missing row and `500` for a database failure.
+`404` for a missing row and `500` for a database failure. Only a successful
+lookup of the ad triggers a request for its seller. The service uses the stored
+`user_id` and sends no caller credentials.
+
+After [launching the stack](../README.md#launching-the-stack) with a fresh database,
+run `curl -fsS http://127.0.0.1:8080/ads/1`. The seed ad belongs to Bob.
+
+```json
+{
+  "id": 1,
+  "title": "Leather sofa #1",
+  "price_cents": 25000,
+  "photo_url": "https://example.com/photos/ad-1.jpg",
+  "user_id": "00000000-0000-0000-0000-000000000002",
+  "username": "bob",
+  "created_at": "2024-06-01T02:00:00Z"
+}
+```
+
+Every successful detail response includes `username`. It contains the seller's
+nickname verbatim. If the user is missing, the ID differs, the name is blank,
+the lookup fails or all slots are busy, the ad still returns `200` with
+`"username": null`. A canceled caller stops the lookup. `GET /ads` keeps its
+six fields per ad and makes no user requests.
+
+### Running the lookup
+
+- `IDENTITY_URL` defaults to `http://localhost:8081`. Compose uses
+  `http://users-api:8081` without publishing a user port. Ads can start and
+  serve reads while the user service is unavailable. Configure a trusted
+  service without redirects. The supplied client follows redirects and decodes
+  the first JSON value without a response size limit.
+- `IDENTITY_TIMEOUT` bounds the user call, including reading the body. It
+  defaults to `250ms` for absent, invalid or nonpositive durations. Positive
+  Go durations above `2s` are capped to leave time in the five-second shutdown
+  window. An earlier caller deadline wins.
+- Each ads process shares one router with 64 lookup slots. When all are busy,
+  the next read skips the lookup immediately. There is no application retry
+  or cache. The supplied client uses Go's default transport, so the ads
+  executable sets its per-host connection and idle limits to 64 at startup.
+  This affects all outbound HTTP in this process. A dial can continue after
+  a request ends and occupy a slot in the connection pool until it finishes
+  or hits the default dial timeout. An admitted lookup can wait for a
+  connection within its own time budget.
+
+These limits are starting assumptions. Before scaling, measure identity latency,
+the fraction of null usernames and concurrent calls per replica. Look for
+`seller username unavailable` warnings with reason `lookup_failed`,
+`invalid_user` or `capacity`. A missing seller and an upstream outage both
+produce `lookup_failed`. Each router allows one warning in flight and waits a
+minute after it completes before logging again. Reads never wait for a warning.
+One missing seller can mask another failure, and a blocked log sink or process
+shutdown can cause warnings to be lost.
+The ads health check stays green during identity outages.
+
+On SIGINT or SIGTERM, both APIs start their five-second shutdown window
+without writing a `shutting down` message. Go reports temporary accept errors
+before retrying a connection. Both servers send those reports asynchronously
+so a blocked warning on stderr cannot stall retries or hold up shutdown.
+Each server allows one `net/http` diagnostic in flight. It drops overlapping
+messages, including reports of recovered panics, and can lose the last message
+on exit. A stalled writer can hold one goroutine per server. Startup logs
+and errors during shutdown or database close can still block.
+
+When stopping the sample stack after a burst, stop the ads API first so its
+connections close. An unused connection to the sample user service can take
+up its entire five-second shutdown window.
+
+Update strict JSON decoders to accept the new nullable field before rollout.
+Consumers should tolerate an absent field during a mixed deployment or rollback.
+Reverting the ads binary and Compose configuration requires no database migration.
 
 ## Deleting an ad
 
@@ -34,8 +104,9 @@ the ad absent. Another caller can receive the same status while the ad is still 
 
 ## Try it locally
 
-Build from a clean checkout on an isolated host. The sample Dockerfile copies
-the build context into the image, including any local files in that context.
+Build from a clean checkout on an isolated host. The shared build rules admit
+module files and non-test Go sources under `ads/`, `common/` and `users/`. Keep
+local Go files out of those directories when building images.
 
 From the repository root, run `docker compose up -d --build --wait` to build
 the [sample stack](../README.md#launching-the-stack) and wait for its health checks.
@@ -87,7 +158,7 @@ go test -v -count=10 -shuffle=on -run 'Postgres$' ./ads/internal/cmd/ads-api
 
 | Scenario | What the test verifies |
 | --- | --- |
-| Lookup | IDs 1 and 4294967297 have the same low 32 bits. Each must return its own six fields even with a row at ID 0. A missing row and an unavailable table produce different statuses. |
+| Lookup | IDs 1 and 4294967297 have the same low 32 bits. Each must return its own ad and seller even with a row at ID 0. A missing row and an unavailable table produce different statuses without contacting identity. |
 | Rejection and retry | The stored rows remain unchanged after denied requests. Deletion removes only the requested ad. |
 | Concurrent deletes | Two database sessions wait on the same row. With the same owner, only one delete succeeds. After a transfer, both former-owner requests return 404 and the new owner keeps the ad. |
 | Rollback | Rejecting an invalid caller leaves the transaction usable. A delete is visible only inside the transaction. A separate session checks every field of every row before and after rollback. |
@@ -95,8 +166,22 @@ go test -v -count=10 -shuffle=on -run 'Postgres$' ./ads/internal/cmd/ads-api
 
 Each delete and cancellation test needs permission to create a schema. The test runs the table
 migration there and drops the schema in a fresh session during cleanup.
-The lookup test also needs temporary table privileges. Allow spare connections
+The lookup test also needs temporary table privileges. It starts a local user
+server and exercises the startup configuration. A 500ms reply yields null
+with the default timeout and a name with a one-second override. The Go tests
+also exercise cancellation, capacity, recovery and timeout boundaries without
+requiring a separately running user service. Allow spare connections
 for PostgreSQL cancellation and cleanup.
+
+`TestShutdownDrainsActiveRequest` holds a real HTTP request open for 3.5 seconds
+once the listener closes and checks that the client receives the response.
+On Unix, `TestShutdownDuringUsernameWarning` sends SIGTERM to an isolated
+child process while a seller warning holds the logger. The child must
+complete graceful shutdown before the test releases the writer.
+`TestAcceptDuringBlockedWarning` injects two temporary listener errors and checks
+that a new request succeeds, shutdown completes and the first diagnostic arrives
+intact after release. `TestServerErrorLog` checks buffer reuse, overlapping
+writes and recovery.
 
 The concurrency test assumes PostgreSQL's default
 `READ COMMITTED` isolation and needs three simultaneous connections. It
@@ -110,7 +195,10 @@ If you started the database only for these tests, stop it with
 
 The [Go and PostgreSQL job](../.github/workflows/ci.yml) runs on pull requests
 and pushes to `main`. It checks modules and formatting, runs `go vet`, builds
-without cgo and tests the result checker. It then runs the Go race suite
+without cgo and tests the result checker. A scratch Docker build checks that
+only the module files and non-test Go sources reach the image, even when
+local notes and environment files are present. CI compiles both services
+from those files. The job runs the Go race suite
 against a disposable PostgreSQL 16 service. The test role can create schemas
 and temporary tables. The job verifies that the role has no superuser
 privileges, no delete fixtures remain and `go.mod` and `go.sum` are unchanged.
