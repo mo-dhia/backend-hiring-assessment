@@ -149,31 +149,45 @@ func TestDeleteAdByID(t *testing.T) {
 	query := "^" + regexp.QuoteMeta("DELETE FROM ads WHERE id = $1 AND user_id = $2::uuid") + "$"
 
 	for _, tc := range []struct {
-		name string
-		rows int64
-		want error
+		name  string
+		owner domain.UserID
+		rows  int64
+		want  error
 	}{
-		{"deleted the owned ad", 1, nil},
-		{"no ad matched both identifiers", 0, adsdao.ErrNotFound},
+		{"canonical UUID", owner, 1, nil},
+		{"compact UUID", "aaaaaaaa000000000000000000000001", 1, nil},
+		{"uppercase UUID", "AAAAAAAA-0000-0000-0000-000000000001", 1, nil},
+		{"braces and optional separators", "{aaaa-aaaa0000-0000-0000-0000-0000-0001}", 1, nil},
+		{"no ad matched both identifiers", owner, 0, adsdao.ErrNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dao, mock := newMockDAO(t)
-			mock.ExpectExec(query).WithArgs(int64(id), owner.String()).WillReturnResult(sqlmock.NewResult(0, tc.rows))
+			mock.ExpectExec(query).WithArgs(int64(id), tc.owner.String()).WillReturnResult(sqlmock.NewResult(0, tc.rows))
 
-			err := dao.DeleteAdByID(t.Context(), id, owner)
+			err := dao.DeleteAdByID(t.Context(), id, tc.owner)
 
 			assert.ErrorIs(t, err, tc.want)
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
 
+	t.Run("honors cancellation before executing the delete", func(t *testing.T) {
+		dao, _ := newMockDAO(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		err := dao.DeleteAdByID(ctx, id, owner)
+		assert.ErrorIs(t, err, context.Canceled)
+	})
+
 	t.Run("preserves the execution error", func(t *testing.T) {
 		dao, mock := newMockDAO(t)
-		mock.ExpectExec(query).WithArgs(int64(id), owner.String()).WillReturnError(context.Canceled)
+		dbErr := errors.New("connection reset")
+		mock.ExpectExec(query).WithArgs(int64(id), owner.String()).WillReturnError(dbErr)
 
 		err := dao.DeleteAdByID(t.Context(), id, owner)
-
-		assert.ErrorIs(t, err, context.Canceled)
+		assert.ErrorIs(t, err, dbErr)
+		assert.NotErrorIs(t, err, adsdao.ErrNotFound)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
