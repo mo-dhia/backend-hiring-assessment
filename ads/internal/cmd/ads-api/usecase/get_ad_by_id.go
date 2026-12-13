@@ -8,6 +8,9 @@ import (
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/domain"
 )
 
+// MaxIdentityLookups bounds concurrent seller lookups per shared detail handler.
+const MaxIdentityLookups = 64
+
 type (
 	// GetAdByIDFunc returns the requested ad. If it is missing, the error wraps [adsdao.ErrNotFound].
 	GetAdByIDFunc func(ctx context.Context, id domain.AdID) (domain.Ad, error)
