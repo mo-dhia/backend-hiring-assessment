@@ -100,6 +100,15 @@ func TestGetAdByID(t *testing.T) {
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
+	t.Run("honors cancellation before querying", func(t *testing.T) {
+		dao, _ := newMockDAO(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		_, err := dao.GetAdByID(ctx, 42)
+		assert.ErrorIs(t, err, context.Canceled)
+	})
+
 	t.Run("returns ErrNotFound when no row", func(t *testing.T) {
 		dao, mock := newMockDAO(t)
 		mock.ExpectQuery("SELECT").
