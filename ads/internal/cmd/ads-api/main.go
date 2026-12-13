@@ -3,22 +3,26 @@ package main
 import (
 	"context"
 	"log/slog"
+	"net/http"
 	"os"
 
+	adsdao "github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao/postgres"
-	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/http"
+	adshttp "github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/http"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/usecase"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/common/httpserver"
+	usersclient "github.mpi-internal.com/leboncoin/backend-hiring-assessment/users/pkg"
+	usersapi "github.mpi-internal.com/leboncoin/backend-hiring-assessment/users/pkg/api"
 )
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(httpserver.Run); err != nil {
 		slog.Error("api stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
+func run(serve func(context.Context, string, http.Handler) error) error {
 	ctx := context.Background()
 	cfg := Load()
 
@@ -32,12 +36,19 @@ func run() error {
 		}
 	}()
 
-	router := http.NewRouter(http.Usecases{
+	return serve(ctx, cfg.HTTPAddr, cfg.router(adDAO))
+}
+
+func (cfg Config) router(store adsdao.DAO) http.Handler {
+	users := usersapi.NewClient(cfg.IdentityURL, identityTimeout(cfg.IdentityTimeout))
+	return newRouter(store, users, slog.Default())
+}
+
+func newRouter(adDAO adsdao.DAO, users usersclient.UserClient, logger *slog.Logger) http.Handler {
+	return adshttp.NewRouter(adshttp.Usecases{
 		CreateAd: usecase.NewCreateAdFunc(adDAO),
-		GetAd:    usecase.NewGetAdByIDFunc(adDAO),
+		GetAd:    usecase.NewGetAdByIDFunc(adDAO, users, logger),
 		DeleteAd: usecase.NewDeleteAdByIDFunc(adDAO),
 		ListAds:  usecase.NewListAdsFunc(adDAO),
 	})
-
-	return httpserver.Run(ctx, cfg.HTTPAddr, router)
 }

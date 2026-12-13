@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/domain"
 	adshttp "github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/http"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/usecase"
+	mockusers "github.mpi-internal.com/leboncoin/backend-hiring-assessment/users/pkg/mock"
 )
 
 func TestDeleteAdByIDPostgres(t *testing.T) {
@@ -29,7 +31,7 @@ func TestDeleteAdByIDPostgres(t *testing.T) {
 	store, _ := newDeleteTestStore(t, ctx, cfg)
 	router := adshttp.NewRouter(adshttp.Usecases{
 		DeleteAd: usecase.NewDeleteAdByIDFunc(store),
-		GetAd:    usecase.NewGetAdByIDFunc(store),
+		GetAd:    usecase.NewGetAdByIDFunc(store, mockusers.New(t), slog.Default()),
 	})
 	const owner = "aaaaaaaa-0000-0000-0000-000000000001"
 	const other = "bbbbbbbb-0000-0000-0000-000000000002"
