@@ -39,6 +39,7 @@ There are 2 entities in this sample:
 |--------|---------------|------|-----------------------------------------------------------------------------------|
 | `POST` | `/ads`        | yes | Create an ad                                                                      |
 | `GET` | `/ads/{id}`   | no | Get a single ad                                                                   |
+| `DELETE` | `/ads/{id}` | yes | [Permanently delete an ad owned by the caller](ads/README.md#deleting-an-ad) |
 | `GET` | `/ads`        | no | List ads (filterable by `title`, `user_id`, `min_price_cents`, `max_price_cents`) |
 | `POST` | `/ads/import` | yes | Bulk ad import                                                                    |
 
@@ -71,8 +72,11 @@ Authorization: 00000000-0000-0000-0000-000000000001
 
 ## Tests
 
-To launch all the tests:
+Run the default Go suite from the repository root.
 
 ```shell
-go test ./...
+go test -count=1 ./...
 ```
+
+PostgreSQL tests skip unless `ADS_TEST_DATABASE_URL` is set. See the
+[database test instructions](ads/README.md#run-the-tests) for the full suite.
