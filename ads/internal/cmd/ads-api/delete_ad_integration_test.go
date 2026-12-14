@@ -23,10 +23,10 @@ import (
 )
 
 func TestDeleteAdByIDPostgres(t *testing.T) {
-	dsn := deleteTestDSN(t)
+	cfg := deleteTestConfig(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	store, _ := newDeleteTestStore(t, ctx, dsn)
+	store, _ := newDeleteTestStore(t, ctx, cfg)
 	router := adshttp.NewRouter(adshttp.Usecases{
 		DeleteAd: usecase.NewDeleteAdByIDFunc(store),
 		GetAd:    usecase.NewGetAdByIDFunc(store),
@@ -79,7 +79,7 @@ func TestDeleteAdByIDPostgres(t *testing.T) {
 }
 
 func TestConcurrentDeleteAdByIDPostgres(t *testing.T) {
-	dsn := deleteTestDSN(t)
+	cfg := deleteTestConfig(t)
 	const owner = "aaaaaaaa-0000-0000-0000-000000000001"
 	const other = "bbbbbbbb-0000-0000-0000-000000000002"
 	for _, tc := range []struct {
@@ -93,7 +93,7 @@ func TestConcurrentDeleteAdByIDPostgres(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			store, control := newDeleteTestStore(t, ctx, dsn)
+			store, control := newDeleteTestStore(t, ctx, cfg)
 			router := adshttp.NewRouter(adshttp.Usecases{DeleteAd: usecase.NewDeleteAdByIDFunc(store)})
 
 			// The previous owner is visible to readers until this writer commits.
@@ -171,11 +171,20 @@ func waitForBlockedDeletes(t *testing.T, ctx context.Context, tx pgx.Tx, results
 	}
 }
 
+// The control session sees only committed data, even while the DAO holds a transaction.
+func committedAds(t *testing.T, ctx context.Context, control *pgx.Conn) string {
+	t.Helper()
+	var rows string
+	require.NoError(t, control.QueryRow(ctx, "SELECT jsonb_agg(a ORDER BY id)::text FROM ads a").Scan(&rows))
+	return rows
+}
+
 func TestDeleteAdRollbackPostgres(t *testing.T) {
-	dsn := deleteTestDSN(t)
+	cfg := deleteTestConfig(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	store, _ := newDeleteTestStore(t, ctx, dsn)
+	store, control := newDeleteTestStore(t, ctx, cfg)
+	before := committedAds(t, ctx, control)
 	tx, err := store.Begin(ctx)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
@@ -186,28 +195,106 @@ func TestDeleteAdRollbackPostgres(t *testing.T) {
 	_, err = tx.GetAdByID(ctx, 2)
 	require.ErrorIs(t, err, adsdao.ErrNotFound)
 
+	assert.Equal(t, before, committedAds(t, ctx, control), "uncommitted changes leaked")
+
 	require.NoError(t, tx.Rollback())
-	ad, err := store.GetAdByID(ctx, 2)
-	require.NoError(t, err)
-	assert.Equal(t, "sofa", ad.Title)
+	assert.Equal(t, before, committedAds(t, ctx, control), "rollback changed the stored ads")
+}
+
+// A context precheck alone cannot stop SQL already waiting on a lock.
+func TestCanceledAdQueryPostgres(t *testing.T) {
+	cfg := deleteTestConfig(t)
+	cfg.RuntimeParams["lock_timeout"] = "15s" // Backstop beyond the test deadline.
+	for _, method := range []string{http.MethodGet, http.MethodDelete} {
+		t.Run(method, func(t *testing.T) {
+			ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+			defer stop()
+			store, control := newDeleteTestStore(t, ctx, cfg)
+			before := committedAds(t, ctx, control)
+			tx, err := control.Begin(ctx)
+			require.NoError(t, err)
+			var worker sync.WaitGroup
+			t.Cleanup(func() {
+				rollback, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = tx.Rollback(rollback)
+				worker.Wait()
+			})
+
+			// ACCESS EXCLUSIVE blocks ordinary reads as well as deletes.
+			_, err = tx.Exec(ctx, "LOCK TABLE ads IN ACCESS EXCLUSIVE MODE")
+			require.NoError(t, err)
+			query, cancel := context.WithCancel(ctx)
+			defer cancel()
+			done := make(chan error, 1)
+			worker.Go(func() {
+				if method == http.MethodGet {
+					_, err := store.GetAdByID(query, 1)
+					done <- err
+					return
+				}
+				done <- store.DeleteAdByID(query, 1, "aaaaaaaa-0000-0000-0000-000000000001")
+			})
+
+			// Only our worker can wait on this private table. Keep the lock
+			// until pgx's asynchronous cancellation reaches the server.
+			waitForAdQuery(t, ctx, tx, true)
+			cancel()
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, context.Canceled)
+			case <-ctx.Done():
+				t.Fatal("query did not return after cancellation")
+			}
+			waitForAdQuery(t, ctx, tx, false)
+			require.NoError(t, tx.Rollback(ctx))
+			assert.Equal(t, before, committedAds(t, ctx, control))
+		})
+	}
+}
+
+func waitForAdQuery(t *testing.T, ctx context.Context, tx pgx.Tx, wantBlocked bool) {
+	t.Helper()
+	const query = `
+		SELECT EXISTS (
+			SELECT 1 FROM pg_locks
+			WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database())
+			  AND relation = 'ads'::regclass AND locktype = 'relation' AND NOT granted
+			  AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+		)`
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		var blocked bool
+		require.NoError(t, tx.QueryRow(ctx, query).Scan(&blocked), "waiting for blocked=%t", wantBlocked)
+		if blocked == wantBlocked {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for blocked=%t", wantBlocked)
+		case <-tick.C:
+		}
+	}
 }
 
 // Check the DSN before registering subtests so the parent reports a skip too.
-func deleteTestDSN(t *testing.T) string {
+func deleteTestConfig(t *testing.T) *pgx.ConnConfig {
 	t.Helper()
 	dsn := os.Getenv("ADS_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("set ADS_TEST_DATABASE_URL to run the PostgreSQL integration test")
 	}
-	return dsn
+	cfg, err := pgx.ParseConfig(dsn)
+	require.NoError(t, err)
+	return cfg
 }
 
 // Writes must be visible across pooled connections, so each test owns one schema.
-func newDeleteTestStore(t *testing.T, ctx context.Context, dsn string) (*postgres.DAO, *pgx.Conn) {
+func newDeleteTestStore(t *testing.T, ctx context.Context, base *pgx.ConnConfig) (*postgres.DAO, *pgx.Conn) {
 	t.Helper()
 	schema := pgx.Identifier{"delete_ad_" + rand.Text()}.Sanitize()
-	cfg, err := pgx.ParseConfig(dsn)
-	require.NoError(t, err)
+	cfg := base.Copy()
 	cfg.RuntimeParams["search_path"] = schema
 	conn, err := pgx.ConnectConfig(ctx, cfg)
 	require.NoError(t, err)
