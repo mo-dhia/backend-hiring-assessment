@@ -171,11 +171,20 @@ func waitForBlockedDeletes(t *testing.T, ctx context.Context, tx pgx.Tx, results
 	}
 }
 
+// The control session sees only committed data, even while the DAO holds a transaction.
+func committedAds(t *testing.T, ctx context.Context, control *pgx.Conn) string {
+	t.Helper()
+	var rows string
+	require.NoError(t, control.QueryRow(ctx, "SELECT jsonb_agg(a ORDER BY id)::text FROM ads a").Scan(&rows))
+	return rows
+}
+
 func TestDeleteAdRollbackPostgres(t *testing.T) {
 	dsn := deleteTestDSN(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	store, _ := newDeleteTestStore(t, ctx, dsn)
+	store, control := newDeleteTestStore(t, ctx, dsn)
+	before := committedAds(t, ctx, control)
 	tx, err := store.Begin(ctx)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
@@ -186,10 +195,10 @@ func TestDeleteAdRollbackPostgres(t *testing.T) {
 	_, err = tx.GetAdByID(ctx, 2)
 	require.ErrorIs(t, err, adsdao.ErrNotFound)
 
+	assert.Equal(t, before, committedAds(t, ctx, control), "uncommitted changes leaked")
+
 	require.NoError(t, tx.Rollback())
-	ad, err := store.GetAdByID(ctx, 2)
-	require.NoError(t, err)
-	assert.Equal(t, "sofa", ad.Title)
+	assert.Equal(t, before, committedAds(t, ctx, control), "rollback changed the stored ads")
 }
 
 // Check the DSN before registering subtests so the parent reports a skip too.
