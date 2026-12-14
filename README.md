@@ -10,45 +10,51 @@ Please refer to [these instructions](INSTRUCTIONS.md).
 
 # Ads API
 
-A small Go HTTP API around a single domain: *ads* (classified ads).
-
-The API needs an up-and-running postgres database, which can be launched via the provided Docker Compose file.
+Use the Ads API to browse, publish and delete classified ads. The
+[service guide](ads/README.md) covers seller lookups, bulk imports and
+deletion. The [OpenAPI reference](ads/internal/cmd/ads-api/specs/openapi.yaml)
+lists the request and response formats.
 
 ## Requirements
 
-- Go 1.26 or later
-- Docker with the Compose plugin
+- Docker with the Compose plugin to run the sample stack
+- Go 1.26 or later to build or test the API locally
 
 ## Launching the stack
+
+Use a clean checkout on an isolated host. The sample trusts caller-supplied
+user IDs and publishes ports 8080 (API) and 5432 (PostgreSQL) on the host.
 
 ```bash
 docker compose up -d --build --wait
 ```
 
-Use a clean checkout on an isolated host. Both images copy the module files and
-non-test Go sources under `ads/`, `common/` and `users/`. Local Go files there
-can enter the images even if Git ignores them.
+The API listens at `http://localhost:8080`. Compose also starts PostgreSQL
+and an internal user service. A fresh database loads the schema and sample ads.
 
-Compose starts the ads API, PostgreSQL and the sample user service.
-A fresh database loads the schema and seed ads.
-The user service is internal to Compose. The sample exposes ports 8080 and 5432
-on the host and trusts caller-supplied user IDs.
+Both images include the module files and non-test Go sources under `ads/`,
+`common/` and `users/`. Local Go files in those directories can enter the
+images even if Git ignores them.
 
 ## Model
 
-There are 2 entities in this sample:
-- ad (title, price, etc...)
-- user (id and nickname only)
+An ad has a title, a price in euro cents, a photo URL and an owner. The ads
+API stores the owner's ID and looks up their nickname when you request a
+single ad. Listing ads skips that lookup.
 
 ## API
 
-| Method | Path          | Auth | Description                                                                       |
-|--------|---------------|------|-----------------------------------------------------------------------------------|
-| `POST` | `/ads`        | yes | Create an ad                                                                      |
-| `GET` | `/ads/{id}`   | no | [Get an ad and its seller’s username](ads/README.md#looking-up-an-ad) |
-| `DELETE` | `/ads/{id}` | yes | [Permanently delete an ad owned by the caller](ads/README.md#deleting-an-ad) |
-| `GET` | `/ads`        | no | List ads (filterable by `title`, `user_id`, `min_price_cents`, `max_price_cents`) |
-| `POST` | `/ads/import` | yes | Bulk ad import                                                                    |
+| Method | Path | Owner ID required | What it does |
+| --- | --- | --- | --- |
+| `GET` | `/health` | No | Check that the API responds |
+| `GET` | `/ads` | No | Filter ads by `title`, `user_id`, `min_price_cents` or `max_price_cents` |
+| `GET` | `/ads/{adID}` | No | [Read an ad and its seller's username](ads/README.md#looking-up-an-ad) |
+| `HEAD` | `/ads/{adID}` | No | [Check an ad without downloading its body](ads/README.md#checking-an-ad-with-head) |
+| `POST` | `/ads` | Yes | Create an ad |
+| `POST` | `/ads/import` | Yes | [Import ads and handle a failed batch](ads/README.md#importing-ads) |
+| `DELETE` | `/ads/{adID}` | Yes | [Delete an ad you own](ads/README.md#deleting-an-ad) |
+
+Each `GET` route also accepts `HEAD`. The server sends the headers without the response body.
 
 ```bash
 # Health check
@@ -69,9 +75,10 @@ curl -s -X POST http://localhost:8080/ads \
 
 ## Authentication
 
-To pass authentication information to a call, simply add the `Authorization` header with the user ID in plain text.
-
-It will be extracted by the service.
+For writes, put the owner's UUID directly in the `Authorization` header.
+The sample accepts this value without verifying who sent it. Anyone who
+can reach the API can copy an owner ID from a public ad and use it to
+write as that owner.
 
 ```
 Authorization: 00000000-0000-0000-0000-000000000001
