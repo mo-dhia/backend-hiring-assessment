@@ -4,6 +4,20 @@
 [Delete an ad](#deleting-an-ad) · [Run tests](#run-the-tests) ·
 [OpenAPI reference](internal/cmd/ads-api/specs/openapi.yaml)
 
+## Filtering by price
+
+To find ads priced between €50 and €100, send both bounds in whole cents.
+An ad priced at either limit is included.
+
+```sh
+curl -fsS 'http://127.0.0.1:8080/ads?min_price_cents=5000&max_price_cents=10000'
+```
+
+Omit a bound, leave it empty or set it to zero to disable it. Two nonzero
+bounds in reverse order give an empty list. Both filters accept signed 64-bit
+integers, including negative values for compatibility. Fractions and numbers
+outside that range return `400`. Keep prices as integers to preserve every cent.
+
 ## Looking up an ad
 
 `GET /ads/{adID}` returns one ad with a UTC timestamp. The API looks up the
