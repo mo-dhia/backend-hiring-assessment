@@ -105,3 +105,30 @@ simulates a transfer with SQL. The API has no transfer endpoint.
 
 If you started the database only for these tests, stop it with
 `docker compose stop ads-database`.
+
+## Continuous integration
+
+The [Go and PostgreSQL job](../.github/workflows/ci.yml) runs on pull requests
+and pushes to `main`. It checks modules and formatting, runs `go vet`, builds
+without cgo and tests the result checker. It then runs the Go race suite
+against a disposable PostgreSQL 16 service. The test role can create schemas
+and temporary tables. The job verifies that the role has no superuser
+privileges, no delete fixtures remain and `go.mod` and `go.sum` are unchanged.
+
+To reproduce the test gate from the repository root, keep the disposable
+database running and set `ADS_TEST_DATABASE_URL` as above. Use Bash and Python 3.
+
+```bash
+(cd .github/ci && python3 -B -m unittest -v) &&
+  bash .github/ci/run-tests.sh
+```
+
+The [result checker](../.github/ci/check_tests.py) matches the package list
+from Go and requires each database scenario above to pass. It rejects skipped
+tests, incomplete results and packages with test files that run no tests.
+Packages without test files may skip. When adding or renaming an integration
+case, update both `REQUIRED` and the independent `CASES` fixture in the
+[checker tests](../.github/ci/test_check_tests.py). The [test script](../.github/ci/run-tests.sh)
+sets `GOFLAGS=-mod=readonly` so local test filters cannot silently reduce
+coverage. A failure from either Go or the checker fails the job. The checker
+prints logs until Go finishes so other packages can complete their cleanup.
