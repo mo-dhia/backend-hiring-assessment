@@ -1,12 +1,13 @@
 # Ads API
 
+[Look up an ad](#looking-up-an-ad) · [Import ads](#importing-ads) ·
+[Delete an ad](#deleting-an-ad) · [Run tests](#run-the-tests) ·
+[OpenAPI reference](internal/cmd/ads-api/specs/openapi.yaml)
+
 ## Looking up an ad
 
-`GET /ads/{adID}` passes the signed 64-bit ID to a single primary-key lookup.
-It returns the matching ad with a UTC timestamp, `400` for an invalid ID,
-`404` for a missing row and `500` for a database failure. Only a successful
-lookup of the ad triggers a request for its seller. The service uses the stored
-`user_id` and sends no caller credentials.
+`GET /ads/{adID}` returns one ad with a UTC timestamp. The API looks up the
+seller using the ad's stored `user_id`. It never forwards your credentials.
 
 After [launching the stack](../README.md#launching-the-stack) with a fresh database,
 run `curl -fsS http://127.0.0.1:8080/ads/1`. The seed ad belongs to Bob.
@@ -23,58 +24,76 @@ run `curl -fsS http://127.0.0.1:8080/ads/1`. The seed ad belongs to Bob.
 }
 ```
 
-Every successful detail response includes `username`. It contains the seller's
-nickname verbatim. If the user is missing, the ID differs, the name is blank,
-the lookup fails or all slots are busy, the ad still returns `200` with
-`"username": null`. A canceled caller stops the lookup. `GET /ads` keeps its
-six fields per ad and makes no user requests.
+A successful `GET /ads/{adID}` always includes `username`. Normally it's the seller's
+nickname, exactly as the user service returned it. You'll still get the ad
+with `200` and `"username": null` if the seller is missing, the returned ID
+doesn't match, the name is blank, the lookup fails or all lookup slots are
+busy. Canceling the request stops the lookup.
 
-### Running the lookup
+`GET /ads` skips the user service. Each ad in the list has the six fields
+shown above apart from `username`.
 
-- `IDENTITY_URL` defaults to `http://localhost:8081`. Compose uses
-  `http://users-api:8081` without publishing a user port. Ads can start and
-  serve reads while the user service is unavailable. Configure a trusted
-  service without redirects. The supplied client follows redirects and decodes
-  the first JSON value without a response size limit.
-- `IDENTITY_TIMEOUT` bounds the user call, including reading the body. It
-  defaults to `250ms` for absent, invalid or nonpositive durations. Positive
-  Go durations above `2s` are capped to leave time in the five-second shutdown
-  window. An earlier caller deadline wins.
-- Each ads process shares one router with 64 lookup slots. When all are busy,
-  the next read skips the lookup immediately. There is no application retry
-  or cache. The supplied client uses Go's default transport, so the ads
-  executable sets its per-host connection and idle limits to 64 at startup.
-  This affects all outbound HTTP in this process. A dial can continue after
-  a request ends and occupy a slot in the connection pool until it finishes
-  or hits the default dial timeout. An admitted lookup can wait for a
-  connection within its own time budget.
+### Checking an ad with HEAD
 
-These limits are starting assumptions. Before scaling, measure identity latency,
-the fraction of null usernames and concurrent calls per replica. Look for
-`seller username unavailable` warnings with reason `lookup_failed`,
-`invalid_user` or `capacity`. A missing seller and an upstream outage both
-produce `lookup_failed`. Each router allows one warning in flight and waits a
-minute after it completes before logging again. Reads never wait for a warning.
-One missing seller can mask another failure, and a blocked log sink or process
-shutdown can cause warnings to be lost.
-The ads health check stays green during identity outages.
+`HEAD /ads/{adID}` returns the status and headers without a response body.
+It runs the same handler as `GET`. When the ad exists, the request can use a
+seller lookup slot and wait up to `IDENTITY_TIMEOUT` (250 ms by default). An
+earlier caller deadline wins. If the user service times out or all slots are
+busy, the API still returns `200`.
 
-On SIGINT or SIGTERM, both APIs start their five-second shutdown window
-without writing a `shutting down` message. Go reports temporary accept errors
-before retrying a connection. Both servers send those reports asynchronously
-so a blocked warning on stderr cannot stall retries or hold up shutdown.
-Each server allows one `net/http` diagnostic in flight. It drops overlapping
-messages, including reports of recovered panics, and can lose the last message
-on exit. A stalled writer can hold one goroutine per server. Startup logs
-and errors during shutdown or database close can still block.
+| Status | What happened |
+| --- | --- |
+| `200` | The ad exists. The seller's name may be unavailable. |
+| `400` | The ID isn't a signed 64-bit integer. |
+| `404` | There's no ad with this ID. |
+| `500` | The database lookup failed. |
 
-When stopping the sample stack after a burst, stop the ads API first so its
-connections close. An unused connection to the sample user service can take
-up its entire five-second shutdown window.
+Both methods use one primary-key lookup for a valid ID. Invalid IDs, missing
+ads and database failures skip the seller lookup. To check that the
+API is running, use `GET /health`. It skips both lookups.
 
-Update strict JSON decoders to accept the new nullable field before rollout.
-Consumers should tolerate an absent field during a mixed deployment or rollback.
-Reverting the ads binary and Compose configuration requires no database migration.
+## Importing ads
+
+Send one JSON object to `POST /ads/import` with `Content-Type: application/json`.
+The handler attempts to decode JSON even if that header is missing or different.
+Put the owner's UUID in the `Authorization` header. The same owner applies
+to every ad. Leave `user_id` out of the body and use whole euro cents for
+`price_cents`.
+
+```json
+{
+  "ads": [
+    {"title": "Bike", "price_cents": 12000, "photo_url": "https://example.com/bike.jpg"},
+    {"title": "Helmet", "price_cents": 1500, "photo_url": "https://example.com/helmet.jpg"}
+  ]
+}
+```
+
+On success, `201` returns the new IDs in the order you sent the ads.
+For example, in `{"ids":[1,2]}`, ID 1 belongs to the bike and ID 2 to the helmet.
+
+**Check what was saved before retrying.** Each ad is saved separately.
+If the helmet fails, the bike stays published. The API stops at the first
+write error and returns `500` with no IDs. Resending the batch after an
+error or a lost response can create duplicates.
+
+| Status | What to check |
+| --- | --- |
+| `401` | The owner header was missing or blank. The API checks it before decoding the body. |
+| `400` | Send a nonempty body. Check the first JSON value for syntax errors, unknown fields and wrong types. No ads were saved. |
+| `500` | Check the owner UUID and look for ads already saved from this batch. |
+
+The sample trusts the header. PostgreSQL checks the UUID only when it
+inserts an ad. An invalid, nonblank ID fails on the first insert, but an
+empty batch still returns `201` with `{"ids":[]}`.
+
+Send each field once. The decoder treats `Title` and `title` as the same
+field and ignores anything after the first JSON value. Check the array
+before submitting it.
+
+- `{"ads":null}`, `{"ads":[]}`, `{}` and a JSON `null` body create no ads.
+- `{"ads":[null]}` and `{"ads":[{}]}` each create **one ad** with empty
+  strings and a zero price. Missing or null fields also use these defaults.
 
 ## Deleting an ad
 
@@ -129,6 +148,68 @@ only the ID returned by that request. Expect `204` followed by `404`.
 )
 ```
 
+## Running the lookup
+
+| Setting | Default | How it works |
+| --- | --- | --- |
+| `IDENTITY_URL` | `http://localhost:8081` | Compose uses `http://users-api:8081` and keeps the port internal. |
+| `IDENTITY_TIMEOUT` | `250ms` | Covers the entire user request, including the response body. An earlier caller deadline wins. |
+
+Set the timeout as a Go duration. Missing, invalid or nonpositive values
+use the default. The API caps longer timeouts at `2s` to leave room for
+shutdown. Use a trusted service without redirects. The client follows
+redirects and reads the first JSON value without a size limit.
+
+Each ads process has 64 seller lookup slots. If all are busy, the next
+request skips the lookup immediately. The API neither caches names nor
+retries failed lookups.
+
+At startup, the ads API also sets Go's default HTTP transport to allow up
+to 64 connections per host, including up to 64 idle ones. This affects all
+outbound calls that use that transport. A connection attempt can outlive
+the request until it succeeds or times out. A new lookup may then spend
+part of its timeout waiting for a connection.
+
+### Monitoring seller lookups
+
+The ads API can start and serve reads during a user service outage.
+Its health check still passes. Track lookup latency, the share of ads with
+a null username and concurrent calls per replica before scaling.
+
+Look for `seller username unavailable` in the logs.
+
+| Reason | What it means |
+| --- | --- |
+| `lookup_failed` | The user was missing or the call failed, for example during an outage. |
+| `invalid_user` | The returned ID differed from the owner ID or the nickname was blank. |
+| `capacity` | All 64 lookup slots were busy. |
+
+Reads never wait for the warning. Each router sends one at a time and waits
+a minute after it finishes before logging again. A single missing seller can
+mask another failure during that minute. A blocked log writer or shutdown
+can also cause lost warnings.
+
+### Shutting down
+
+On SIGINT or SIGTERM, both APIs start their five-second shutdown window
+without writing a `shutting down` message. Go reports temporary accept errors
+before retrying a connection. Both servers send those reports asynchronously
+so a blocked warning on stderr cannot stall retries or hold up shutdown.
+Each server allows one `net/http` diagnostic in flight. It drops overlapping
+messages, including reports of recovered panics, and can lose the last message
+on exit. A stalled writer can hold one goroutine per server. Startup logs
+and errors during shutdown or database close can still block.
+
+When stopping the sample stack after a burst, stop the ads API first so its
+connections close. An unused connection to the sample user service can take
+up its entire five-second shutdown window.
+
+### Rolling out username support
+
+Update strict JSON decoders to accept the new nullable field before rollout.
+Consumers should tolerate an absent field during a mixed deployment or rollback.
+Reverting the ads binary and Compose configuration requires no database migration.
+
 ## Run the tests
 
 From the repository root, run `go test -count=1 ./...` for the default suite.
@@ -136,10 +217,16 @@ It checks routing, caller selection, signed IDs, UUID formats, SQL arguments,
 requests canceled before execution and error mapping. Database tests skip
 when `ADS_TEST_DATABASE_URL` is unset. Use `-v` to see the skip reason.
 
+`TestHeadAd` checks the bytes sent over HTTP and counts seller lookups.
+`TestImportAdsBody` checks which inputs reach the create operation.
+`TestHandlerImportAds` checks ID order and what happens when a write fails.
+
+### PostgreSQL tests
+
 For the full suite, use a disposable PostgreSQL database. These commands start
-only the database from [Compose](../docker-compose.yml). The tests run the Go
-handlers directly. The race detector requires cgo and a C compiler. Omit
-`-race` to run the same scenarios without race detection.
+only the database from [Compose](../docker-compose.yml). The tests exercise Go
+handlers directly and start local servers for HTTP checks. Race detection
+requires cgo and a C compiler. Omit `-race` to run without it.
 
 ```sh
 docker compose up -d --wait ads-database
@@ -164,47 +251,55 @@ go test -v -count=10 -shuffle=on -run 'Postgres$' ./ads/internal/cmd/ads-api
 | Rollback | Rejecting an invalid caller leaves the transaction usable. A delete is visible only inside the transaction. A separate session checks every field of every row before and after rollback. |
 | Cancellation | PostgreSQL confirms that a read or delete is blocked. Canceling the query clears the wait before the lock is released. All rows stay unchanged. |
 
-Each delete and cancellation test needs permission to create a schema. The test runs the table
-migration there and drops the schema in a fresh session during cleanup.
-The lookup test also needs temporary table privileges. It starts a local user
-server and exercises the startup configuration. A 500ms reply yields null
-with the default timeout and a name with a one-second override. The Go tests
-also exercise cancellation, capacity, recovery and timeout boundaries without
-requiring a separately running user service. Allow spare connections
-for PostgreSQL cancellation and cleanup.
+The database user needs permission to create schemas and temporary tables.
+Each delete or cancellation test creates a schema, runs the table migration
+and drops the schema from a fresh session. Allow spare connections for
+cancellation and cleanup.
+
+The lookup test starts a local user service. With a 500 ms delay, the
+default timeout yields a null username and a one-second timeout returns
+the name. Other tests cover cancellation, capacity and recovery without a
+separately running user service.
+
+The concurrency test uses PostgreSQL's default `READ COMMITTED` isolation
+and three simultaneous connections. It checks `pg_locks` and
+`pg_blocking_pids` before releasing the row. It transfers ownership through
+SQL because the API has no transfer endpoint.
+
+If you started the database only for these tests, stop it with
+`docker compose stop ads-database`.
+
+### Shutdown and logging tests
 
 `TestShutdownDrainsActiveRequest` holds a real HTTP request open for 3.5 seconds
 once the listener closes and checks that the client receives the response.
 On Unix, `TestShutdownDuringUsernameWarning` sends SIGTERM to an isolated
-child process while a seller warning holds the logger. The child must
-complete graceful shutdown before the test releases the writer.
+child process while a seller warning holds the logger. Shutdown must
+finish before the test releases the writer.
+
 `TestAcceptDuringBlockedWarning` injects two temporary listener errors and checks
 that a new request succeeds, shutdown completes and the first diagnostic arrives
 intact after release. `TestServerErrorLog` checks buffer reuse, overlapping
 writes and recovery.
 
-The concurrency test assumes PostgreSQL's default
-`READ COMMITTED` isolation and needs three simultaneous connections. It
-checks `pg_locks` and `pg_blocking_pids` before releasing the row. The test
-simulates a transfer with SQL. The API has no transfer endpoint.
-
-If you started the database only for these tests, stop it with
-`docker compose stop ads-database`.
-
 ## Continuous integration
 
 The [Go and PostgreSQL job](../.github/workflows/ci.yml) runs on pull requests
-and pushes to `main`. It checks modules and formatting, runs `go vet`, builds
-without cgo and tests the result checker. A scratch Docker build checks that
-only the module files and non-test Go sources reach the image, even when
-local notes and environment files are present. CI compiles both services
-from those files. The job runs the Go race suite
-against a disposable PostgreSQL 16 service. The test role can create schemas
-and temporary tables. The job verifies that the role has no superuser
-privileges, no delete fixtures remain and `go.mod` and `go.sum` are unchanged.
+and pushes to `main`.
 
-To reproduce the test gate from the repository root, keep the disposable
-database running and set `ADS_TEST_DATABASE_URL` as above. Use Bash and Python 3.
+1. Check modules and formatting, run `go vet`, build without cgo and test the
+   result checker.
+2. Export the shared Docker build context and compare the files with the
+   expected module files and non-test Go sources. Compile both services from
+   the exported files. This checks the file filter without starting containers
+   for the two APIs.
+3. Run the race suite against a disposable PostgreSQL 16 database. Confirm
+   the test role can create schemas and temporary tables without superuser
+   privileges, no delete or cancellation schemas remain and the module files are unchanged.
+
+To run the checker tests and race suite locally, keep the disposable
+database running and set `ADS_TEST_DATABASE_URL` as above. From the repository
+root, use Bash and Python 3.
 
 ```bash
 (cd .github/ci && python3 -B -m unittest -v) &&
