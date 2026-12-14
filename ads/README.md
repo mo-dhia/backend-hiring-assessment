@@ -1,5 +1,11 @@
 # Ads API
 
+## Looking up an ad
+
+`GET /ads/{adID}` passes the signed 64-bit ID to a single primary-key lookup.
+It returns the matching ad with a UTC timestamp, `400` for an invalid ID,
+`404` for a missing row and `500` for a database failure.
+
 ## Deleting an ad
 
 `DELETE /ads/{adID}` permanently removes one ad. The service takes a signed 64-bit
@@ -27,6 +33,9 @@ All responses have an empty body. A repeated delete returns `404` and leaves
 the ad absent. Another caller can receive the same status while the ad is still live.
 
 ## Try it locally
+
+Build from a clean checkout on an isolated host. The sample Dockerfile copies
+the build context into the image, including any local files in that context.
 
 From the repository root, run `docker compose up -d --build --wait` to build
 the [sample stack](../README.md#launching-the-stack) and wait for its health checks.
@@ -68,22 +77,26 @@ go test -race -shuffle=on -count=1 ./...
 go vet ./...
 ```
 
-To repeat the [delete scenarios](internal/cmd/ads-api/delete_ad_integration_test.go)
-with the variable still set, run
+To repeat the [lookup](internal/cmd/ads-api/get_ad_integration_test.go) and
+[write and cancellation](internal/cmd/ads-api/delete_ad_integration_test.go)
+scenarios with the variable still set, run
 
 ```sh
-go test -v -count=10 -run 'Delete.*Postgres' ./ads/internal/cmd/ads-api
+go test -v -count=10 -shuffle=on -run 'Postgres$' ./ads/internal/cmd/ads-api
 ```
 
 | Scenario | What the test verifies |
 | --- | --- |
+| Lookup | IDs 1 and 4294967297 have the same low 32 bits. Each must return its own six fields even with a row at ID 0. A missing row and an unavailable table produce different statuses. |
 | Rejection and retry | The stored rows remain unchanged after denied requests. Deletion removes only the requested ad. |
 | Concurrent deletes | Two database sessions wait on the same row. With the same owner, only one delete succeeds. After a transfer, both former-owner requests return 404 and the new owner keeps the ad. |
-| Rollback | Rejecting an invalid caller leaves the transaction usable. A subsequent delete is visible inside that transaction and rollback restores the row. |
+| Rollback | Rejecting an invalid caller leaves the transaction usable. A delete is visible only inside the transaction. A separate session checks every field of every row before and after rollback. |
+| Cancellation | PostgreSQL confirms that a read or delete is blocked. Canceling the query clears the wait before the lock is released. All rows stay unchanged. |
 
-Each delete test needs permission to create a schema. The test runs the table
+Each delete and cancellation test needs permission to create a schema. The test runs the table
 migration there and drops the schema in a fresh session during cleanup.
-The full suite also needs temporary table privileges for the GET tests.
+The lookup test also needs temporary table privileges. Allow spare connections
+for PostgreSQL cancellation and cleanup.
 
 The concurrency test assumes PostgreSQL's default
 `READ COMMITTED` isolation and needs three simultaneous connections. It
