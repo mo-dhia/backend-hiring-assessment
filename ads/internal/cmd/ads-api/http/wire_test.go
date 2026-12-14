@@ -11,7 +11,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -55,6 +57,11 @@ func TestEarlyWriteRejection(t *testing.T) {
 	})
 	s := httptest.NewServer(router)
 	defer s.Close()
+	for _, target := range []string{"POST /ads", "POST /ads/import"} {
+		for _, expect := range []string{"", "\r\nExpect: 100-continue"} {
+			incompleteRequest(t, s.URL, target, "Content-Length: 1048577\r\nAuthorization: "+testOwner+expect, "", 413)
+		}
+	}
 	for _, tc := range []struct{ header, part string }{
 		{"Content-Length: 42", "{"},
 		{"Transfer-Encoding: chunked", "2a\r\n{"},
@@ -111,4 +118,89 @@ func TestEarlyWriteRejection(t *testing.T) {
 		router.ServeHTTP(w, r)
 		require.Empty(t, w.Header().Values("Connection"))
 	}
+}
+
+// Hold a successful EOF until the handler deadline has fired. Only the
+// virtual clock advances, so the test covers the boundary without real sleeps.
+type delayedEOF struct{ io.ReadCloser }
+
+func (b delayedEOF) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		time.Sleep(writeBudget)
+		synctest.Wait()
+	}
+	return n, err
+}
+
+func TestImportUploadDeadline(t *testing.T) {
+	require.Equal(t, 10*time.Second, writeBudget)
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		handler := NewRouter(Usecases{CreateAd: func(context.Context, usecase.CreateAdRequest) (domain.AdID, error) {
+			calls++
+			return 42, nil
+		}})
+		for _, tc := range []struct {
+			body   string
+			status int
+			retry  string
+		}{
+			{`{"ads":[{}]}`, 503, "1"},
+			{`{"ads":[`, 400, ""},
+		} {
+			r := httptest.NewRequest("POST", "/ads/import", strings.NewReader(tc.body))
+			r.Header.Set("Authorization", testOwner)
+			r.Body = delayedEOF{r.Body}
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			require.Equal(t, tc.status, w.Code, "completed upload %s", tc.body)
+			require.Equal(t, tc.retry, w.Header().Get("Retry-After"))
+			require.Empty(t, w.Body.Bytes())
+			require.Empty(t, w.Header().Values("Connection"))
+			require.Zero(t, calls)
+		}
+	})
+	var calls atomic.Int32
+	h := NewRouter(Usecases{CreateAd: func(ctx context.Context, req usecase.CreateAdRequest) (domain.AdID, error) {
+		calls.Add(1)
+		return 42, nil
+	}})
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 150*time.Millisecond)
+		defer cancel()
+		h.ServeHTTP(w, r.WithContext(ctx))
+	}))
+	defer s.Close()
+	for _, path := range []string{"/ads", "/ads/import"} {
+		for _, owner := range []string{testOwner, "invalid"} {
+			incompleteRequest(t, s.URL, "POST "+path, "Content-Length: 42\r\nAuthorization: "+owner, "!", 408)
+		}
+		incompleteRequest(t, s.URL, "POST "+path, "Authorization: "+testOwner+"\r\nTransfer-Encoding: chunked", "3\r\n{", 408)
+		incompleteRequest(t, s.URL, "POST "+path, "Authorization: "+testOwner+"\r\nTransfer-Encoding: chunked", "100002\r\n"+strings.Repeat("x", 1<<20+1), 413)
+	}
+	require.Zero(t, calls.Load())
+	// A completed upload must clear the earlier socket deadline. Keep the
+	// connection idle past that deadline, then use it again.
+	c, err := net.DialTimeout("tcp", s.Listener.Addr().String(), time.Second)
+	require.NoError(t, err)
+	defer c.Close()
+	require.NoError(t, c.SetDeadline(time.Now().Add(3*time.Second)))
+	rd := bufio.NewReader(c)
+	for _, path := range []string{"/ads", "/ads/import", "/ads"} {
+		b := zeroAd
+		if path == "/ads/import" {
+			b = `{"ads":[{}]}`
+		}
+		_, err = fmt.Fprintf(c, "POST %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: %s\r\nContent-Length: %d\r\n\r\n%s", path, testOwner, len(b), b)
+		require.NoError(t, err)
+		resp, err := http.ReadResponse(rd, nil)
+		require.NoError(t, err)
+		require.Equal(t, 201, resp.StatusCode)
+		_, err = io.Copy(io.Discard, resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		time.Sleep(200 * time.Millisecond)
+	}
+	require.Equal(t, int32(3), calls.Load())
 }
