@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -137,6 +140,77 @@ func TestHandlerImportAds(t *testing.T) {
 		defer resp.Body.Close()
 
 		assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+		data, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.Empty(t, data, "the client receives no IDs for earlier writes")
 		assert.Equal(t, 2, call)
 	})
+}
+
+func TestImportAdsBody(t *testing.T) {
+	send := func(input, owner, media string) (*httptest.ResponseRecorder, []usecase.CreateAdRequest) {
+		var writes []usecase.CreateAdRequest
+		router := NewRouter(Usecases{CreateAd: func(_ context.Context, ad usecase.CreateAdRequest) (domain.AdID, error) {
+			writes = append(writes, ad)
+			return domain.AdID(10 - len(writes)), nil
+		}})
+		req := httptest.NewRequest(http.MethodPost, "/ads/import", strings.NewReader(input))
+		// Call the router directly so the HTTP transport cannot trim the header first.
+		if owner != "" {
+			req.Header.Set("Authorization", owner)
+		}
+		if media != "" {
+			req.Header.Set("Content-Type", media)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec, writes
+	}
+
+	for _, tc := range []struct {
+		name   string
+		owner  string
+		input  string
+		status int
+	}{
+		{"missing caller before decode", "", "{", 401},
+		{"blank caller before decode", " \t ", "{", 401},
+		{"malformed", "owner", "{", 400},
+		{"unknown field", "owner", `{"extra":true}`, 400},
+		{"owner override", "owner", `{"ads":[{},{"user_id":"other"}]}`, 400},
+		{"wrong type", "owner", `{"ads":[{},{"price_cents":"1"}]}`, 400},
+		{"overflow", "owner", `{"ads":[{},{"price_cents":9223372036854775808}]}`, 400},
+		{"underflow", "owner", `{"ads":[{},{"price_cents":-9223372036854775809}]}`, 400},
+		{"null body", "owner", "null", 201},
+		{"missing array", "owner", "{}", 201},
+		{"null array", "owner", `{"ads":null}`, 201},
+		{"empty batch accepts nonblank owner", "invalid", `{"ads":[]}`, 201},
+		{"only first value", "owner", `{} {"ads":[{}]}`, 201},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec, writes := send(tc.input, tc.owner, "application/json")
+			require.Empty(t, writes)
+			require.Equal(t, tc.status, rec.Code)
+			if tc.status == http.StatusCreated {
+				require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+				require.JSONEq(t, `{"ids":[]}`, rec.Body.String())
+			} else {
+				require.Empty(t, rec.Body.Bytes())
+			}
+		})
+	}
+
+	const batch = `{"ads":[null, {}, {"title":null,"price_cents":null,"photo_url":null},
+		{"Title":"low","price_cents":-9223372036854775808},{"title":"high","price_cents":9223372036854775807}]}`
+	for _, media := range []string{"", "text/plain"} {
+		rec, writes := send(batch, "  owner\t", media)
+		require.Equal(t, http.StatusCreated, rec.Code)
+		require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+		require.JSONEq(t, `{"ids":[9,8,7,6,5]}`, rec.Body.String())
+		require.Equal(t, []usecase.CreateAdRequest{
+			{OwnerID: "owner"}, {OwnerID: "owner"}, {OwnerID: "owner"},
+			{OwnerID: "owner", Title: "low", PriceCents: math.MinInt64},
+			{OwnerID: "owner", Title: "high", PriceCents: math.MaxInt64},
+		}, writes)
+	}
 }

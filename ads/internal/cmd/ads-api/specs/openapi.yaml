@@ -2,8 +2,8 @@ openapi: "3.0.3"
 
 info:
   title: Ads API
-  description: List, read, create, and delete classified ads.
-  version: "1.2.0"
+  description: Browse, create, import and delete classified ads.
+  version: "1.2.1"
 
 servers:
   - url: http://localhost:8080
@@ -89,6 +89,64 @@ paths:
         "500":
           description: Unexpected server error.
 
+  /ads/import:
+    post:
+      summary: Import ads for one owner
+      operationId: importAds
+      tags: [ads]
+      security:
+        - userID: []
+      description: |
+        Put the owner's UUID in Authorization. The sample trims the header
+        and checks for a nonblank value before decoding the body. It trusts
+        that value for every ad without checking the caller's identity.
+
+        Send one JSON object with Content-Type application/json. The handler
+        decodes the first JSON value regardless of the request Content-Type
+        and ignores trailing input. Use each field once, as spelled below.
+        The decoder also matches names without regard to case.
+
+        The API saves ads one at a time. If a write fails, earlier ads stay
+        published. Check which ads exist before retrying a failed batch or
+        a request whose response was lost. Replays can create duplicates.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ImportAdsBody"
+            example:
+              ads:
+                - title: Bike
+                  price_cents: 12000
+                  photo_url: https://example.com/bike.jpg
+                - title: Helmet
+                  price_cents: 1500
+                  photo_url: https://example.com/helmet.jpg
+      responses:
+        "201":
+          description: |
+            Generated IDs in request order. An empty batch returns an empty
+            array even if the nonblank owner header isn't a valid UUID.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportAdsResponse"
+              example:
+                ids: [1, 2]
+        "400":
+          description: |
+            The body is empty or the first value contains invalid JSON, an
+            unknown field such as user_id, or a value of the wrong type.
+            No ads were saved. The response has no body.
+        "401":
+          description: The Authorization header is missing or blank. The response has no body.
+        "500":
+          description: |
+            Import stopped at the first failed insert. The response has no
+            body, even if earlier inserts succeeded. PostgreSQL checks the
+            owner UUID on insert, so an invalid UUID also causes this error.
+
   /ads/{adID}:
     parameters:
       - name: adID
@@ -115,6 +173,28 @@ paths:
           description: No ad exists with this ID.
         "500":
           description: Unexpected server error.
+
+    head:
+      summary: Check an ad without downloading the response body
+      operationId: headAd
+      tags: [ads]
+      description: |
+        HEAD runs the same handler as GET. A matching ad can use a seller
+        lookup slot and wait up to IDENTITY_TIMEOUT unless the caller's
+        deadline comes first. A failed seller lookup or a full pool still
+        returns 200. Invalid IDs, missing ads and database errors skip the
+        seller lookup. All responses have an empty body.
+
+        Use GET /health for a liveness check without either lookup.
+      responses:
+        "200":
+          description: The ad exists.
+        "400":
+          description: The ad ID is not a signed 64-bit integer.
+        "404":
+          description: No ad exists with this ID.
+        "500":
+          description: The database lookup failed.
 
     delete:
       summary: Delete an ad owned by the caller
@@ -207,6 +287,54 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Ad"
+
+    ImportAdsBody:
+      type: object
+      nullable: true
+      additionalProperties: false
+      description: |
+        A JSON null body or a missing, null or empty ads array creates no
+        ads. An empty HTTP body fails to decode.
+      properties:
+        ads:
+          type: array
+          nullable: true
+          items:
+            $ref: "#/components/schemas/ImportAdItem"
+
+    ImportAdItem:
+      type: object
+      nullable: true
+      additionalProperties: false
+      description: |
+        All three fields are optional. Use each name at most once.
+        Missing or null strings default to an empty string, and a missing
+        or null price defaults to zero. A null item or an empty object
+        creates one ad with all three defaults.
+      properties:
+        title:
+          type: string
+          nullable: true
+        price_cents:
+          type: integer
+          format: int64
+          nullable: true
+          minimum: -9223372036854775808
+          maximum: 9223372036854775807
+          description: Whole euro cents. Write 100 for one euro. Decimal and exponent forms are rejected.
+        photo_url:
+          type: string
+          nullable: true
+
+    ImportAdsResponse:
+      type: object
+      required: [ids]
+      properties:
+        ids:
+          type: array
+          items:
+            type: integer
+            format: int64
 
     CreateAdBody:
       type: object
