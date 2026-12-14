@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/domain"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/usecase"
+	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/common/middleware"
 )
 
 // The peer neither finishes the upload nor closes its write side. Read to
@@ -137,10 +138,11 @@ func TestImportUploadDeadline(t *testing.T) {
 	require.Equal(t, 10*time.Second, writeBudget)
 	synctest.Test(t, func(t *testing.T) {
 		calls := 0
-		handler := NewRouter(Usecases{CreateAd: func(context.Context, usecase.CreateAdRequest) (domain.AdID, error) {
+		h := newImportHandler(func(context.Context, usecase.ImportAdsRequest) ([]domain.AdID, error) {
 			calls++
-			return 42, nil
-		}})
+			return nil, nil
+		})
+		handler := middleware.RequireAuth(http.HandlerFunc(h.serve))
 		for _, tc := range []struct {
 			body   string
 			status int
@@ -159,10 +161,15 @@ func TestImportUploadDeadline(t *testing.T) {
 			require.Empty(t, w.Body.Bytes())
 			require.Empty(t, w.Header().Values("Connection"))
 			require.Zero(t, calls)
+			require.Empty(t, h.uploads)
+			require.Empty(t, h.writes)
 		}
 	})
 	var calls atomic.Int32
-	h := NewRouter(Usecases{CreateAd: func(ctx context.Context, req usecase.CreateAdRequest) (domain.AdID, error) {
+	h := NewRouter(Usecases{ImportAds: func(context.Context, usecase.ImportAdsRequest) ([]domain.AdID, error) {
+		calls.Add(1)
+		return []domain.AdID{42}, nil
+	}, CreateAd: func(ctx context.Context, req usecase.CreateAdRequest) (domain.AdID, error) {
 		calls.Add(1)
 		return 42, nil
 	}})

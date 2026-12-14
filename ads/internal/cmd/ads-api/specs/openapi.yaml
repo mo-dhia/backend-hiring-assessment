@@ -7,7 +7,7 @@ info:
     Send GET, HEAD and DELETE without a request body. On HTTP/1 the server
     closes the connection after replying if it leaves a body unread.
     This includes writes rejected before the upload finishes.
-  version: "1.3.0"
+  version: "1.4.0"
 
 servers:
   - url: http://localhost:8080
@@ -120,9 +120,13 @@ paths:
         is invalid. Use each field once, as spelled below.
         The decoder also matches names without regard to case.
 
-        The API saves ads one at a time. If a write fails, earlier ads stay
-        published. Check which ads exist before retrying a failed batch or
-        a request whose response was lost. Replays can create duplicates.
+        Send one ads array of at most 500 items. The API saves the whole batch
+        in one transaction. Upload and storage share a 10-second deadline.
+        At most eight uploads and two database operations can run concurrently
+        for imports per API process. An overloaded server can reject the request
+        before reading it. All errors have empty bodies.
+        A lost reply or commit error can leave a completed batch in storage.
+        Reconcile before resubmitting. Repeated imports create new ads.
       requestBody:
         required: true
         content:
@@ -158,13 +162,11 @@ paths:
         "408":
           description: The upload did not finish in time.
         "413":
-          description: The request body exceeds 1 MiB.
+          description: The request exceeds 1 MiB or 500 ads.
         "500":
-          description: |
-            Import stopped at the first failed insert. The response has no
-            body, even if earlier inserts succeeded.
+          description: A storage error occurred. The commit outcome may be unknown.
         "503":
-          description: The deadline expired before the first insert.
+          description: Import capacity is full, the pre-commit deadline expired or a lock was unavailable.
           headers:
             Retry-After:
               description: Wait at least one second.
@@ -325,6 +327,7 @@ components:
       properties:
         ads:
           type: array
+          maxItems: 500
           nullable: true
           items:
             $ref: "#/components/schemas/ImportAdItem"
