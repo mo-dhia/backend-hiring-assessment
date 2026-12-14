@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -26,6 +28,7 @@ import (
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/usecase"
 	usersclient "github.mpi-internal.com/leboncoin/backend-hiring-assessment/users/pkg"
 	usersapi "github.mpi-internal.com/leboncoin/backend-hiring-assessment/users/pkg/api"
+	mockusers "github.mpi-internal.com/leboncoin/backend-hiring-assessment/users/pkg/mock"
 )
 
 func detailRequest(ctx context.Context, router http.Handler, id int) *httptest.ResponseRecorder {
@@ -123,6 +126,54 @@ func TestAdUsername(t *testing.T) {
 	assertUsername(t, detailRequest(ctx, router, 7), `"Sam"`)
 	assertUsername(t, detailRequest(ctx, Config{IdentityURL: ":bad-url"}.router(store), 7), "null")
 	require.Equal(t, before+3, calls.Load())
+}
+
+func TestHeadAd(t *testing.T) {
+	store := mockdao.New(t)
+	users := mockusers.New(t)
+	ad := domain.Ad{ID: 7, UserID: "seller"}
+	store.On("GetAdByID", mock.Anything, ad.ID).Return(ad, nil).Twice()
+	store.On("GetAdByID", mock.Anything, domain.AdID(8)).Return(domain.Ad{}, adsdao.ErrNotFound).Once()
+	store.On("GetAdByID", mock.Anything, domain.AdID(9)).Return(domain.Ad{}, errors.New("offline")).Once()
+	users.On("GetUserByID", mock.Anything, ad.UserID).Return(usersclient.User{UserID: ad.UserID, Nickname: "Sam"}, nil).Once()
+	users.On("GetUserByID", mock.Anything, ad.UserID).Return(usersclient.User{}, context.DeadlineExceeded).Once()
+
+	srv := httptest.NewServer(newRouter(store, users, slog.New(slog.DiscardHandler)))
+	defer srv.Close()
+	check := func(method, path string, status, totalLookups int) {
+		t.Helper()
+		// A HEAD-aware client hides any bytes the server sends after the headers.
+		conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 5*time.Second)
+		require.NoError(t, err)
+		defer conn.Close()
+		require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+		req := httptest.NewRequest(method, path, nil)
+		req.Close = true
+		require.NoError(t, req.Write(conn))
+		wire, err := io.ReadAll(conn)
+		require.NoError(t, err)
+		_, body, ok := bytes.Cut(wire, []byte("\r\n\r\n"))
+		require.True(t, ok)
+		require.Empty(t, body)
+
+		resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(wire)), req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, status, resp.StatusCode)
+		if method == http.MethodHead && status == http.StatusOK {
+			require.Equal(t, []string{"application/json"}, resp.Header.Values("Content-Type"))
+		}
+		users.AssertNumberOfCalls(t, "GetUserByID", totalLookups)
+	}
+
+	check("GET", "/health", 200, 0)
+	check("HEAD", "/ads/bad", 400, 0)
+	check("HEAD", "/ads/-9223372036854775809", 400, 0)
+	check("HEAD", "/ads/9223372036854775808", 400, 0)
+	check("HEAD", "/ads/8", 404, 0)
+	check("HEAD", "/ads/9", 500, 0)
+	check("HEAD", "/ads/7", 200, 1)
+	check("HEAD", "/ads/7", 200, 2) // The seller lookup timed out.
 }
 
 // A controllable lookup keeps saturation independent of the HTTP timeout.
