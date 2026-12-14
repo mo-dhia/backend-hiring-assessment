@@ -4,6 +4,10 @@
 [Delete an ad](#deleting-an-ad) · [Run tests](#run-the-tests) ·
 [OpenAPI reference](internal/cmd/ads-api/specs/openapi.yaml)
 
+Send `GET`, `HEAD` and `DELETE` without a body. If you send one, the server
+can reply without reading it and close the HTTP/1 connection. It also closes
+the connection when it rejects an upload before reading the body.
+
 ## Filtering by price
 
 To find ads priced between €50 and €100, send both bounds in whole cents.
