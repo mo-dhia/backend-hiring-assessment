@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -72,4 +74,88 @@ func TestPriceFiltersPostgres(t *testing.T) {
  (11,'desk',$1,'',$2),(12,'chair',$1,'','bbbbbbbb-0000-0000-0000-000000000002')`, int64(large), owner)
 	require.NoError(t, err)
 	check("title=HAIR&user_id="+owner+"&min_price_cents=9007199254740993", all[8:])
+}
+
+// TestPriceContractPostgres follows the same prices from both writers to
+// storage and back onto the wire. A float64 can change either amount by a cent.
+func TestPriceContractPostgres(t *testing.T) {
+	f := setupImport(t)
+	manual := func(body string, status int) []byte {
+		t.Helper()
+		req := httptest.NewRequestWithContext(f.ctx, "POST", "/ads", strings.NewReader(body))
+		req.Header.Set("Authorization", batchOwner)
+		w := httptest.NewRecorder()
+		f.router.ServeHTTP(w, req)
+		require.Equal(t, status, w.Code, body)
+		return w.Body.Bytes()
+	}
+
+	before := f.snapshot()
+	for _, fields := range []string{
+		`"price":123.45`,
+		`"price_cents":12345,"price":123.45`,
+		`"price_cents":123.45`,
+		`"price":"123.45"`,
+		`"price_cents":"12345"`,
+		`"price_cents":1e2`,
+	} {
+		body := `{"title":"desk","photo_url":"",` + fields + `}`
+		require.Empty(t, manual(body, 400))
+		f.submit("prices", `{"ads":[`+body+`]}`, 400)
+		require.Equal(t, before, f.snapshot(), fields)
+	}
+
+	const desk = 9007199254740995
+	const lamp = 9007199254740993
+	var created struct{ ID int64 }
+	raw := manual(`{"title":"contract desk","price_cents":9007199254740995,"photo_url":""}`, 201)
+	require.NoError(t, json.Unmarshal(raw, &created))
+	require.Positive(t, created.ID)
+	const batch = `{"ads":[{"title":"contract lamp","price_cents":9007199254740993,"photo_url":""}]}`
+	ids := f.submit("prices", batch, 201)
+	require.Len(t, ids, 1)
+	require.NotEqual(t, created.ID, ids[0])
+	require.Equal(t, []persistedAd{
+		{created.ID, "contract desk", desk, "", batchOwner},
+		{ids[0], "contract lamp", lamp, "", batchOwner},
+	}, f.rows())
+	f.checkReceipt("prices", ids)
+	f.replay("prices", batch, ids)
+
+	get := func(path string, dest any) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		f.router.ServeHTTP(w, httptest.NewRequestWithContext(f.ctx, "GET", path, nil))
+		require.Equal(t, 200, w.Code, path)
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), dest))
+	}
+	// Keep raw tokens to distinguish integers, quoted strings and decimals.
+	type ad map[string]json.RawMessage
+	check := func(row ad, id, cents int64) {
+		t.Helper()
+		require.Equal(t, strconv.FormatInt(id, 10), string(row["id"]))
+		require.Equal(t, strconv.FormatInt(cents, 10), string(row["price_cents"]))
+		require.NotContains(t, row, "price")
+	}
+	for id, cents := range map[int64]int64{created.ID: desk, ids[0]: lamp} {
+		var detail ad
+		get(fmt.Sprintf("/ads/%d", id), &detail)
+		check(detail, id, cents)
+		var list struct{ Ads []ad }
+		get(fmt.Sprintf("/ads?min_price_cents=%d&max_price_cents=%d", cents, cents), &list)
+		require.Len(t, list.Ads, 1)
+		check(list.Ads[0], id, cents)
+	}
+
+	// Unknown euro filters currently do nothing. A new client must never
+	// send them to this route expecting the server to narrow the results.
+	for _, unknown := range []string{"min_price=90071992547409.96", "max_price=2.00"} {
+		var unfiltered struct{ Ads []struct{ ID int64 } }
+		get("/ads?title=contract&"+unknown, &unfiltered)
+		var got []int64
+		for _, item := range unfiltered.Ads {
+			got = append(got, item.ID)
+		}
+		require.ElementsMatch(t, []int64{created.ID, ids[0]}, got, unknown)
+	}
 }

@@ -48,6 +48,8 @@ run as a non-root user and contain the compiled service and Alpine runtime.
 An ad has a title, a price in euro cents, a photo URL and an owner. The ads
 API stores the owner's ID and looks up their nickname when you request a
 single ad. Listing ads skips that lookup.
+See [the price proposal](ads/price-contract.md) for how to display euros
+without losing cents or breaking existing apps.
 
 ## API
 
