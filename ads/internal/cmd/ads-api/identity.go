@@ -6,12 +6,6 @@ import (
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/usecase"
 )
 
-// The supplied user client uses the process default transport. Install the
-// limits once, before serving requests, and only in the ads executable.
-func init() {
-	http.DefaultTransport = identityTransport(http.DefaultTransport)
-}
-
 func identityTransport(base http.RoundTripper) http.RoundTripper {
 	transport, ok := base.(*http.Transport)
 	if !ok {

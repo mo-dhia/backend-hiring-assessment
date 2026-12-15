@@ -52,7 +52,7 @@ func incompleteRequest(t *testing.T, server, target, headers, body string, want 
 
 func TestEarlyWriteRejection(t *testing.T) {
 	router := NewRouter(Usecases{
-		GetAd:    func(context.Context, domain.AdID) (usecase.AdDetail, error) { return usecase.AdDetail{}, nil },
+		GetAd:    func(context.Context, domain.AdID, bool) (usecase.AdDetail, error) { return usecase.AdDetail{}, nil },
 		ListAds:  func(context.Context, usecase.ListAdsRequest) ([]domain.Ad, error) { return nil, nil },
 		DeleteAd: func(context.Context, domain.AdID, domain.UserID) error { return nil },
 	})

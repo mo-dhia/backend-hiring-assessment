@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"sync"
-	"time"
 
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/domain"
@@ -48,36 +46,15 @@ func beforeCommit(ctx context.Context, err error) error {
 
 // NewImportAdsFunc uses the request deadline throughout the transaction.
 func NewImportAdsFunc(db dao.DAO, logger *slog.Logger) ImportAdsFunc {
-	warnings := &receiptWarnings{logger: logger}
+	var warnings warning
 	persist := importTransaction(db)
 	return func(ctx context.Context, r ImportAdsRequest) ([]domain.AdID, error) {
 		ids, err := persist(ctx, r)
-		warnings.report(err)
+		if errors.Is(err, dao.ErrBadReceipt) {
+			warnings.report(func() { logger.Error("invalid import receipt") })
+		}
 		return ids, err
 	}
-}
-
-// A damaged receipt needs attention even if the client never retries.
-// Keep only one outstanding log write and never include the storage error.
-type receiptWarnings struct {
-	logger *slog.Logger
-	mu     sync.Mutex
-	last   time.Time
-}
-
-func (w *receiptWarnings) report(err error) {
-	if !errors.Is(err, dao.ErrBadReceipt) || !w.mu.TryLock() {
-		return
-	}
-	if time.Since(w.last) < time.Minute {
-		w.mu.Unlock()
-		return
-	}
-	go func() {
-		defer w.mu.Unlock()
-		w.logger.Error("invalid import receipt")
-		w.last = time.Now()
-	}()
 }
 
 func importTransaction(db dao.DAO) ImportAdsFunc {

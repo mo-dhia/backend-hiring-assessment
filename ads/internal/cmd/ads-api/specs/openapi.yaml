@@ -258,11 +258,8 @@ paths:
       operationId: headAd
       tags: [ads]
       description: |
-        HEAD runs the same handler as GET. A matching ad can use a seller
-        lookup slot and wait up to IDENTITY_TIMEOUT unless the caller's
-        deadline comes first. A failed seller lookup or a full pool still
-        returns 200. Invalid IDs, missing ads and database errors skip the
-        seller lookup. All responses have an empty body.
+        Checks the ad in storage without contacting the user service.
+        The response omits the body and its calculated Content-Length.
 
         Use GET /health for a liveness check without either lookup.
       responses:

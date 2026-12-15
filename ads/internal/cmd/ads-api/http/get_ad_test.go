@@ -37,7 +37,7 @@ func TestHandlerGetAd(t *testing.T) {
 			UserID:    "user-1",
 			CreatedAt: createdAt,
 		}
-		srv := newGetAdServer(func(_ context.Context, _ domain.AdID) (usecase.AdDetail, error) {
+		srv := newGetAdServer(func(_ context.Context, _ domain.AdID, _ bool) (usecase.AdDetail, error) {
 			name := "Alex"
 			return usecase.AdDetail{Ad: ad, Username: &name}, nil
 		})
@@ -64,7 +64,7 @@ func TestHandlerGetAd(t *testing.T) {
 	})
 
 	t.Run("keeps an explicit null when the username is unavailable", func(t *testing.T) {
-		router := NewRouter(Usecases{GetAd: func(context.Context, domain.AdID) (usecase.AdDetail, error) {
+		router := NewRouter(Usecases{GetAd: func(context.Context, domain.AdID, bool) (usecase.AdDetail, error) {
 			return usecase.AdDetail{Ad: domain.Ad{ID: 1, UserID: "seller"}}, nil
 		}})
 		rec := httptest.NewRecorder()
@@ -75,7 +75,7 @@ func TestHandlerGetAd(t *testing.T) {
 	})
 
 	t.Run("rejects invalid ad IDs before lookup", func(t *testing.T) {
-		router := NewRouter(Usecases{GetAd: func(_ context.Context, _ domain.AdID) (usecase.AdDetail, error) {
+		router := NewRouter(Usecases{GetAd: func(_ context.Context, _ domain.AdID, _ bool) (usecase.AdDetail, error) {
 			t.Fatal("invalid IDs must not reach the use case")
 			return usecase.AdDetail{}, nil
 		}})
@@ -88,7 +88,7 @@ func TestHandlerGetAd(t *testing.T) {
 	})
 
 	t.Run("returns 404 when ad does not exist", func(t *testing.T) {
-		srv := newGetAdServer(func(_ context.Context, _ domain.AdID) (usecase.AdDetail, error) {
+		srv := newGetAdServer(func(_ context.Context, _ domain.AdID, _ bool) (usecase.AdDetail, error) {
 			return usecase.AdDetail{}, fmt.Errorf("lookup: %w", adsdao.ErrNotFound)
 		})
 		defer srv.Close()
@@ -101,7 +101,7 @@ func TestHandlerGetAd(t *testing.T) {
 	})
 
 	t.Run("returns 500 on unexpected usecase error", func(t *testing.T) {
-		srv := newGetAdServer(func(_ context.Context, _ domain.AdID) (usecase.AdDetail, error) {
+		srv := newGetAdServer(func(_ context.Context, _ domain.AdID, _ bool) (usecase.AdDetail, error) {
 			return usecase.AdDetail{}, errors.New("db down")
 		})
 		defer srv.Close()
@@ -117,7 +117,7 @@ func TestHandlerGetAd(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		var receivedID domain.AdID
-		router := NewRouter(Usecases{GetAd: func(got context.Context, id domain.AdID) (usecase.AdDetail, error) {
+		router := NewRouter(Usecases{GetAd: func(got context.Context, id domain.AdID, _ bool) (usecase.AdDetail, error) {
 			receivedID = id
 			require.NoError(t, got.Err())
 			cancel()
