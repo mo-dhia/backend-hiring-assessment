@@ -67,13 +67,13 @@ func (d *DAO) runner() queryRunner {
 	return d.db
 }
 
-// Begin opens a transaction. Every call made on the returned Tx is part of it, and the caller must end it with Commit or Rollback.
+// Begin opens a READ COMMITTED transaction. Every call made on the returned Tx is part of it, and the caller must end it with Commit or Rollback.
 func (d *DAO) Begin(ctx context.Context) (adsdao.Tx, error) {
 	if d.tx != nil {
 		return nil, errors.New("unable to open a nested transaction")
 	}
 
-	tx, err := d.db.BeginTx(ctx, nil)
+	tx, err := d.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return nil, fmt.Errorf("unable to begin transaction: %w", err)
 	}

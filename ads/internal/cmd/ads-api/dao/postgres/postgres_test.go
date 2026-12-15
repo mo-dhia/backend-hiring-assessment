@@ -330,6 +330,18 @@ func TestTransaction(t *testing.T) {
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
+	t.Run("preserves the commit lock error", func(t *testing.T) {
+		dao, mock := newMockDAO(t)
+		locked := &pgconn.PgError{Code: "55P03"}
+		mock.ExpectBegin()
+		mock.ExpectCommit().WillReturnError(locked)
+
+		tx, err := dao.Begin(ctx)
+		require.NoError(t, err)
+		require.ErrorIs(t, tx.Commit(), locked, "callers need the original PostgreSQL lock error")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
 	t.Run("rollback after commit does nothing", func(t *testing.T) {
 		dao, mock := newMockDAO(t)
 		mock.ExpectBegin()

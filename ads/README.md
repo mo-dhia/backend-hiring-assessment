@@ -103,17 +103,31 @@ to every ad. Leave `user_id` out of the body and use whole euro cents for
 On success, `201` returns the new IDs in the order you sent the ads.
 For example, in `{"ids":[1,2]}`, ID 1 belongs to the bike and ID 2 to the helmet.
 
-**Check what was saved before retrying.** Each ad is saved separately.
-If the helmet fails, the bike stays published. The API stops at the first
-write error and returns `500` with no IDs. Resending the batch after an
-error or a lost response can create duplicates.
+**Send at most 500 ads per request.** Split larger files into smaller
+batches. The server saves each batch in one transaction. If a row fails,
+none of that batch is published. Separate requests commit independently.
+
+The upload and database work share ten seconds. If the response is lost
+or a commit fails, check what was saved before resending. A repeat request
+can publish the whole batch twice.
 
 | Status | What to check |
 | --- | --- |
 | `401` | The owner header was missing or blank. The API checks it before decoding the body. |
 | `400` | Send a nonempty body. Check the owner UUID, syntax, field names and types. No ads were saved. |
-| `500` | Look for ads already saved from this batch. |
-| `503` | The deadline expired before the first insert. Wait at least one second before trying again. |
+| `408` | The upload took too long. |
+| `413` | Limit the upload to 1 MiB or split the batch. The 501st item takes priority over later input errors. |
+| `500` | The outcome may be uncertain. Check for a completed batch. |
+| `503` | The service is busy, the deadline expired before commit or a lock was unavailable. Wait at least the second specified by `Retry-After`. |
+
+Each process accepts eight simultaneous import uploads and reserves at
+most two of its ten database connections for imports. Extra requests get
+`503` immediately, even for an empty or malformed body. A request may
+also get `503` if both slots fill while it uploads. A slow sender can tie
+up an upload slot for ten seconds. Manual creation uses neither limit.
+
+Send only one `ads` field. Repeating it, even with a change of case,
+returns `400`.
 
 The sample trusts the header. A nonempty batch with an invalid owner UUID
 now returns `400`. An empty batch still accepts any nonblank owner and

@@ -21,7 +21,7 @@ type Store interface {
 // DAO stores and retrieves ads.
 type DAO interface {
 	Store
-	// Begin opens a transaction. Every call made on the returned Tx is part of it, and the caller must end it with Commit or Rollback.
+	// Begin opens a READ COMMITTED transaction. Every call made on the returned Tx is part of it, and the caller must end it with Commit or Rollback.
 	Begin(ctx context.Context) (Tx, error)
 }
 

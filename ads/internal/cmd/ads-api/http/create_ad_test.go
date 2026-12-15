@@ -186,7 +186,10 @@ func TestWriteCallerContext(t *testing.T) {
 		fn   http.Handler
 		body string
 	}{
-		{handlerCreateAd(create), zeroAd}, {handlerImportAds(create), `{"ads":[{}]}`},
+		{handlerCreateAd(create), zeroAd}, {handlerImportAds(func(_ context.Context, r usecase.ImportAdsRequest) ([]domain.AdID, error) {
+			owners = append(owners, r.OwnerID)
+			return []domain.AdID{1}, nil
+		}), `{"ads":[{}]}`},
 	} {
 		r := httptest.NewRequest("POST", "/ads", strings.NewReader(tc.body))
 		r.Header.Set("Authorization", "  "+testOwner+"\t")
