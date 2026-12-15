@@ -146,6 +146,7 @@ func TestUsernameWarnings(t *testing.T) {
 		time.Sleep(time.Minute - time.Nanosecond) // Virtual time.
 		check("")
 		time.Sleep(time.Nanosecond)
+		synctest.Wait() // Let the cooldown callback run before the next lookup.
 		check("invalid_user")
 	})
 }

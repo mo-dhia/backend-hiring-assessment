@@ -395,12 +395,13 @@ components:
 
     ImportAdItem:
       type: object
-      minProperties: 1
+      nullable: true
       additionalProperties: false
       description: |
-        Use each name at most once. Include a nonblank title or photo, or a nonzero price.
-        Missing or null strings default to an empty string, and a missing
-        or null price defaults to zero.
+        New ads need a nonblank title or photo, or a nonzero price.
+        Missing or null fields default to empty strings and zero.
+        A null item or empty object can replay a matching legacy receipt.
+        In a new batch either one makes the entire request fail with 400.
       properties:
         title:
           type: string
