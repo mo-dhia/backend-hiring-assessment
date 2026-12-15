@@ -21,6 +21,8 @@ Omit a bound, leave it empty or set it to zero to disable it. Two nonzero
 bounds in reverse order give an empty list. Both filters accept signed 64-bit
 integers, including negative values for compatibility. Fractions and numbers
 outside that range return `400`. Keep prices as integers to preserve every cent.
+See [the price proposal](price-contract.md) for client precision limits and
+why a change of units needs a separate contract.
 
 ## Looking up an ad
 
