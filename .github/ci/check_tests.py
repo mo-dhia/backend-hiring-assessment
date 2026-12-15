@@ -6,19 +6,90 @@ import sys
 
 API = "github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api"
 REQUIRED = {
-    "TestGetAdByIDPostgres",
-    "TestGetAdByIDPostgres/GET_/ads/1",
-    "TestGetAdByIDPostgres/GET_/ads/4294967297",
-    "TestGetAdByIDPostgres/GET_/ads/101",
-    "TestGetAdByIDPostgres/query_failure_returns_500",
-    "TestDeleteAdByIDPostgres",
-    "TestConcurrentDeleteAdByIDPostgres",
-    "TestConcurrentDeleteAdByIDPostgres/one_delete_wins",
-    "TestConcurrentDeleteAdByIDPostgres/former_owner_cannot_delete_after_transfer",
-    "TestDeleteAdRollbackPostgres",
-    "TestCanceledAdQueryPostgres",
-    "TestCanceledAdQueryPostgres/GET",
-    "TestCanceledAdQueryPostgres/DELETE",
+    API: {
+        "TestCanceledAdQueryPostgres",
+        "TestCanceledAdQueryPostgres/DELETE",
+        "TestCanceledAdQueryPostgres/GET",
+        "TestConcurrentDeleteAdByIDPostgres",
+        "TestConcurrentDeleteAdByIDPostgres/former_owner_cannot_delete_after_transfer",
+        "TestConcurrentDeleteAdByIDPostgres/one_delete_wins",
+        "TestConcurrentImportPostgres",
+        "TestConcurrentImportPostgres/cancel_holder",
+        "TestConcurrentImportPostgres/conflict",
+        "TestConcurrentImportPostgres/identical",
+        "TestConcurrentImportPostgres/timeout_waiter",
+        "TestDeleteAdByIDPostgres",
+        "TestDeleteAdRollbackPostgres",
+        "TestGetAdByIDPostgres",
+        "TestGetAdByIDPostgres/GET_/ads/1",
+        "TestGetAdByIDPostgres/GET_/ads/101",
+        "TestGetAdByIDPostgres/GET_/ads/4294967297",
+        "TestGetAdByIDPostgres/query_failure_returns_500",
+        "TestImportAdsPostgres",
+        "TestImportAdsPostgres/commit_rejection",
+        "TestImportAdsPostgres/cross_item_defaults",
+        "TestImportAdsPostgres/keyed",
+        "TestImportAdsPostgres/maintenance",
+        "TestImportAdsPostgres/manual",
+        "TestImportAdsPostgres/missing_migration",
+        "TestImportAdsPostgres/repeated_item_fields",
+        "TestImportAdsPostgres/unkeyed",
+        "TestImportAdsPostgres/unkeyed_commit_rejection",
+        "TestImportInsertLockPostgres",
+        "TestImportInsertLockPostgres/finalize",
+        "TestImportInsertLockPostgres/keyed",
+        "TestImportInsertLockPostgres/unkeyed",
+        "TestImportLostCommitPostgres",
+        "TestImportReadIsolationPostgres",
+        "TestImportReceiptBindingPostgres",
+        "TestImportRollbackPostgres",
+        "TestImportSharedDeadlinePostgres",
+        "TestImportShutdownPostgres",
+        "TestManualDuringImportPostgres",
+        "TestPriceFiltersPostgres",
+        "TestHeadAd",
+        "TestAdUsername",
+        "TestUsernameConcurrency",
+        "TestBlockedIdentityDials",
+        "TestIdentityTimeoutWiring",
+        "TestShutdownDuringUsernameWarning",
+    },
+    API + "/http": {
+        "TestEarlyWriteRejection",
+        "TestWriteCallerContext",
+        "TestCreateBody",
+        "TestImportUploadDeadline",
+        "TestImportLimits",
+        "TestImportValidationCapacity",
+        "TestImportAdsBody",
+        "TestImportAdsBody/repeated_item_fields",
+        "TestImportAdsBody/cross_item_defaults",
+        "TestHandlerCreateAd",
+        "TestHandlerImportAds",
+        "TestHandlerListAds",
+        "TestHandlerDeleteAd",
+        "TestHandlerGetAd",
+        "TestDeleteAdUsesCallerFromContext",
+    },
+    API + "/dao/postgres": {
+        "TestSearchAds",
+        "TestGetAdByID",
+        "TestDeleteAdByID",
+        "TestTransaction",
+        "TestTransaction/preserves_the_commit_lock_error",
+        "TestImportReceipt",
+    },
+    API + "/usecase": {
+        "TestGetAdByID",
+        "TestDeleteAdByID",
+        "TestImportAds",
+        "TestImportReceiptWarning",
+    },
+    "github.mpi-internal.com/leboncoin/backend-hiring-assessment/common/httpserver": {
+        "TestShutdownDrainsActiveRequest",
+        "TestAcceptDuringBlockedWarning",
+        "TestServerErrorLog",
+    },
 }
 
 
@@ -117,9 +188,10 @@ def check(lines, packages=None):
 
     if pending or running:
         raise ValueError(f"incomplete packages: {sorted(pending | running.keys())}")
-    missing = REQUIRED - passed.get(API, set())
+    missing = [f"{pkg}: {name}" for pkg, names in REQUIRED.items()
+               for name in sorted(names - passed.get(pkg, set()))]
     if missing:
-        raise ValueError(f"missing PostgreSQL results: {sorted(missing)}")
+        raise ValueError(f"missing required results: {missing}")
     return sum(map(len, passed.values()))
 
 
@@ -130,4 +202,4 @@ if __name__ == "__main__":
         sys.exit(f"go list failed: {error}")
     except (KeyError, TypeError, ValueError) as error:
         sys.exit(f"Go test verification failed: {error}")
-    print(f"Verified {total} passes including {len(REQUIRED)} required PostgreSQL results.")
+    print(f"Verified {total} passes including {sum(map(len, REQUIRED.values()))} required results.")

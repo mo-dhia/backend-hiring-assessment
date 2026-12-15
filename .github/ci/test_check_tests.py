@@ -19,19 +19,111 @@ def event(action, test=None, package=API):
 
 
 # Keep the fixture independent of the checker's required set.
-CASES = {
-    "TestGetAdByIDPostgres": ("GET_/ads/1", "GET_/ads/4294967297", "GET_/ads/101",
-                              "query_failure_returns_500"),
-    "TestDeleteAdByIDPostgres": (),
-    "TestDeleteAdRollbackPostgres": (),
-    "TestConcurrentDeleteAdByIDPostgres": ("one_delete_wins", "former_owner_cannot_delete_after_transfer"),
-    "TestCanceledAdQueryPostgres": ("GET", "DELETE"),
+# Parent names map to the required subtests in that package.
+CONTRACTS = {
+    API: {
+        "TestCanceledAdQueryPostgres": (
+            "DELETE",
+            "GET",
+        ),
+        "TestConcurrentDeleteAdByIDPostgres": (
+            "former_owner_cannot_delete_after_transfer",
+            "one_delete_wins",
+        ),
+        "TestConcurrentImportPostgres": (
+            "cancel_holder",
+            "conflict",
+            "identical",
+            "timeout_waiter",
+        ),
+        "TestDeleteAdByIDPostgres": (),
+        "TestDeleteAdRollbackPostgres": (),
+        "TestGetAdByIDPostgres": (
+            "GET_/ads/1",
+            "GET_/ads/101",
+            "GET_/ads/4294967297",
+            "query_failure_returns_500",
+        ),
+        "TestImportAdsPostgres": (
+            "commit_rejection",
+            "cross_item_defaults",
+            "keyed",
+            "maintenance",
+            "manual",
+            "missing_migration",
+            "repeated_item_fields",
+            "unkeyed",
+            "unkeyed_commit_rejection",
+        ),
+        "TestImportInsertLockPostgres": (
+            "finalize",
+            "keyed",
+            "unkeyed",
+        ),
+        "TestImportLostCommitPostgres": (),
+        "TestImportReadIsolationPostgres": (),
+        "TestImportReceiptBindingPostgres": (),
+        "TestImportRollbackPostgres": (),
+        "TestImportSharedDeadlinePostgres": (),
+        "TestImportShutdownPostgres": (),
+        "TestManualDuringImportPostgres": (),
+        "TestPriceFiltersPostgres": (),
+        "TestHeadAd": (),
+        "TestAdUsername": (),
+        "TestUsernameConcurrency": (),
+        "TestBlockedIdentityDials": (),
+        "TestIdentityTimeoutWiring": (),
+        "TestShutdownDuringUsernameWarning": (),
+    },
+    API + "/http": {
+        "TestEarlyWriteRejection": (),
+        "TestWriteCallerContext": (),
+        "TestCreateBody": (),
+        "TestImportUploadDeadline": (),
+        "TestImportLimits": (),
+        "TestImportValidationCapacity": (),
+        "TestImportAdsBody": (
+            "repeated_item_fields",
+            "cross_item_defaults",
+        ),
+        "TestHandlerCreateAd": (),
+        "TestHandlerImportAds": (),
+        "TestHandlerListAds": (),
+        "TestHandlerDeleteAd": (),
+        "TestHandlerGetAd": (),
+        "TestDeleteAdUsesCallerFromContext": (),
+    },
+    API + "/dao/postgres": {
+        "TestSearchAds": (),
+        "TestGetAdByID": (),
+        "TestDeleteAdByID": (),
+        "TestTransaction": ("preserves_the_commit_lock_error",),
+        "TestImportReceipt": (),
+    },
+    API + "/usecase": {
+        "TestGetAdByID": (),
+        "TestDeleteAdByID": (),
+        "TestImportAds": (),
+        "TestImportReceiptWarning": (),
+    },
+    "github.mpi-internal.com/leboncoin/backend-hiring-assessment/common/httpserver": {
+        "TestShutdownDrainsActiveRequest": (),
+        "TestAcceptDuringBlockedWarning": (),
+        "TestServerErrorLog": (),
+    },
 }
-DATABASE_RESULTS = sum(1 + len(children) for children in CASES.values())
+CASES = CONTRACTS[API]
+PACKAGES = {pkg: "test" for pkg in CONTRACTS}
+COUNT = sum(1 + len(children) for cases in CONTRACTS.values() for children in cases.values())
 
 
 def suite(cases=CASES, package=API):
-    events = [event("start", package=package)]
+    events = []
+    if package == API:
+        for pkg, required in CONTRACTS.items():
+            if pkg != API:
+                events.extend(suite(required, pkg))
+    events.append(event("start", package=package))
     for parent, children in cases.items():
         events.append(event("run", parent, package))
         for name in children:
@@ -49,8 +141,8 @@ class TestResults(unittest.TestCase):
             *suite(), event("skip", package="empty"), event("cont", "TestOne", "util"),
             event("attr", "TestOne", "util"), event("pass", "TestOne", "util"), event("pass", package="util"),
         ]
-        packages = {API: "test", "util": "test", "empty": "empty"}
-        self.assertEqual(check(events, packages), DATABASE_RESULTS + 1)
+        packages = {**PACKAGES, "util": "test", "empty": "empty"}
+        self.assertEqual(check(events, packages), COUNT + 1)
 
     @patch("check_tests.subprocess.check_output")
     def test_inventory_counts_external_tests(self, command):
@@ -61,23 +153,45 @@ class TestResults(unittest.TestCase):
             text=True,
         )
 
+    def test_required_contracts(self):
+        # A test with the same name in another package cannot fill the gap.
+        for pkg, cases in CONTRACTS.items():
+            for parent, children in cases.items():
+                for child in (None, *children):
+                    name = parent if child is None else parent + "/" + child
+                    events = []
+                    for line in suite():
+                        row = json.loads(line)
+                        test = row.get("Test", "")
+                        if row["Package"] != pkg or not (test == name or test.startswith(name + "/")):
+                            events.append(line)
+                    with self.subTest(pkg=pkg, name=name):
+                        for wrong in (False, True):
+                            packages = PACKAGES.copy()
+                            if wrong:
+                                events.extend(suite({parent: children}, "other"))
+                                packages["other"] = "test"
+                            with self.assertRaises(ValueError) as caught:
+                                check(events, packages)
+                            self.assertIn(f"{pkg}: {name}", str(caught.exception))
+
     def test_every_database_scenario_is_required(self):
         for parent, children in CASES.items():
             with self.subTest(parent=parent), self.assertRaisesRegex(ValueError, parent):
-                check(suite({p: c for p, c in CASES.items() if p != parent}), {API: "test"})
+                check(suite({p: c for p, c in CASES.items() if p != parent}), PACKAGES)
             for child in children:
                 remaining = {**CASES, parent: [c for c in children if c != child]}
                 with self.subTest(child=child), self.assertRaisesRegex(ValueError, child):
-                    check(suite(remaining), {API: "test"})
+                    check(suite(remaining), PACKAGES)
 
     def test_renamed_or_misplaced_result(self):
         parent = "TestCanceledAdQueryPostgres"
         renamed = suite({**CASES, parent: ("READ", "DELETE")})
-        with self.assertRaisesRegex(ValueError, "missing PostgreSQL"):
-            check(renamed, {API: "test"})
+        with self.assertRaisesRegex(ValueError, "missing required"):
+            check(renamed, PACKAGES)
         misplaced = renamed + suite({parent: ("GET",)}, "other")
-        with self.assertRaisesRegex(ValueError, "missing PostgreSQL"):
-            check(misplaced, {API: "test", "other": "test"})
+        with self.assertRaisesRegex(ValueError, "missing required"):
+            check(misplaced, {**PACKAGES, "other": "test"})
 
     def test_drain_and_report_multiple_failures_before_exiting(self):
         events = iter([
@@ -88,7 +202,7 @@ class TestResults(unittest.TestCase):
         ])
         output = io.StringIO()
         with redirect_stdout(output), self.assertRaises(ValueError) as caught:
-            check(events, {API: "test"})
+            check(events, PACKAGES)
         self.assertIn("TestOne", str(caught.exception))
         self.assertIn("build-fail: other", str(caught.exception))
         self.assertEqual(output.getvalue(), "cleanup done\ncompile error\n")
@@ -102,17 +216,17 @@ class TestResults(unittest.TestCase):
              event("skip", package="empty")],
         ):
             with self.subTest(events=events), self.assertRaisesRegex(ValueError, "empty package"):
-                check(suite() + events, {API: "test", "empty": "empty"})
+                check(suite() + events, {**PACKAGES, "empty": "empty"})
 
     def test_skipped_child_fails_even_when_parent_passes(self):
         events = suite()
         child = "TestConcurrentDeleteAdByIDPostgres/one_delete_wins"
         events[events.index(event("pass", child))] = event("skip", child)
         with self.assertRaisesRegex(ValueError, "one_delete_wins skip"):
-            check(events, {API: "test"})
+            check(events, PACKAGES)
 
     def test_package_cannot_disappear_skip_or_pass_without_tests(self):
-        packages = {API: "test", "external": "test"}
+        packages = {**PACKAGES, "external": "test"}
         start = event("start", package="external")
         for extra in (
             [], [start], [start, event("skip", package="external")],
@@ -131,7 +245,7 @@ class TestResults(unittest.TestCase):
         }
         for name, events in cases.items():
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "fail"):
-                check(events, {API: "test"})
+                check(events, PACKAGES)
 
     def test_malformed_or_incomplete_stream(self):
         cases = {
@@ -152,7 +266,7 @@ class TestResults(unittest.TestCase):
         }
         for name, events in cases.items():
             with self.subTest(name=name), self.assertRaises(ValueError):
-                check(events, {API: "test"})
+                check(events, PACKAGES)
 
     def test_subtest_must_run_while_its_parent_is_active(self):
         parent = "TestCanceledAdQueryPostgres"
@@ -162,17 +276,17 @@ class TestResults(unittest.TestCase):
             j = events.index(event(action, parent + "/GET"))
             events[i], events[j] = events[j], events[i]
             with self.subTest(action=action), self.assertRaisesRegex(ValueError, "subtest"):
-                check(events, {API: "test"})
+                check(events, PACKAGES)
 
         events = suite()
         i = events.index(event("run", parent + "/GET"))
         events.insert(i, event("pause", parent))
         events.insert(i + 1, event("cont", parent))
-        self.assertEqual(check(events, {API: "test"}), DATABASE_RESULTS)
+        self.assertEqual(check(events, PACKAGES), COUNT)
         events.remove(event("cont", parent))
         events.insert(i + 3, event("cont", parent))
         with self.assertRaisesRegex(ValueError, "subtest"):
-            check(events, {API: "test"})
+            check(events, PACKAGES)
 
     def test_tagged_output_requires_a_matching_test_run(self):
         parent = "TestHandlerGetAd"
@@ -181,11 +295,11 @@ class TestResults(unittest.TestCase):
         events = suite()[:-1] + [event("run", parent), event("run", child), output,
                                 event("pass", child), event("pass", parent), event("pass")]
         with redirect_stdout(io.StringIO()):
-            self.assertEqual(check(events, {API: "test"}), DATABASE_RESULTS + 2)
+            self.assertEqual(check(events, PACKAGES), COUNT + 2)
             for remove in [("run",), ("pass",), ("run", "pass")]:
                 missing = {event(action, child) for action in remove}
                 with self.subTest(remove=remove), self.assertRaises(ValueError):
-                    check([row for row in events if row not in missing], {API: "test"})
+                    check([row for row in events if row not in missing], PACKAGES)
 
     def test_parallel_tests_require_a_single_pause_and_resume(self):
         for actions in (
@@ -193,7 +307,7 @@ class TestResults(unittest.TestCase):
         ):
             events = suite()[:-1] + [event(a, "TestParallel") for a in ("run", *actions, "pass")]
             with self.subTest(actions=actions), self.assertRaisesRegex(ValueError, "TestParallel"):
-                check(events + [event("pass")], {API: "test"})
+                check(events + [event("pass")], PACKAGES)
 
     def test_parallel_child_waits_for_its_parent_to_resume(self):
         parent, child = "TestBarrier", "TestBarrier/child"
@@ -202,11 +316,11 @@ class TestResults(unittest.TestCase):
             event("cont", parent), event("cont", child), event("pass", child), event("pass", parent),
             event("pass"),
         ]
-        self.assertEqual(check(events, {API: "test"}), DATABASE_RESULTS + 2)
+        self.assertEqual(check(events, PACKAGES), COUNT + 2)
         events.remove(event("cont", parent))
         events.insert(events.index(event("pass", parent)), event("cont", parent))
         with self.assertRaisesRegex(ValueError, child):
-            check(events, {API: "test"})
+            check(events, PACKAGES)
 
     def run_pipeline(self, exit_code, events=None, list_exit=0):
         with tempfile.TemporaryDirectory() as directory:
@@ -214,7 +328,7 @@ class TestResults(unittest.TestCase):
             go.write_text(f"""#!/bin/sh
 echo "$* flags=$GOFLAGS" >&2
 case "$1" in
-    list) echo "{API} 1 0"; exit {list_exit} ;;
+    list) for pkg in {" ".join(PACKAGES)}; do echo "$pkg 1 0"; done; exit {list_exit} ;;
     test) cat; exit {exit_code} ;;
     *) exit 2 ;;
 esac
@@ -246,7 +360,7 @@ esac
 
     def test_pipeline_propagates_a_failed_go_command_after_valid_results(self):
         result = self.run_pipeline(42)
-        self.assertIn(f"Verified {DATABASE_RESULTS} passes", result.stdout, result.stderr)
+        self.assertIn(f"Verified {COUNT} passes", result.stdout, result.stderr)
         self.assertEqual(result.returncode, 42, result.stderr)
 
     def test_pipeline_rejects_skips_even_when_go_succeeds(self):

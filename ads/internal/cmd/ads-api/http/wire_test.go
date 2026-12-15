@@ -1,0 +1,216 @@
+package http
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/domain"
+	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/usecase"
+	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/common/middleware"
+)
+
+// The peer neither finishes the upload nor closes its write side. Read to
+// EOF so an interim 100, stray HEAD bytes or an unclosed socket are visible.
+func incompleteRequest(t *testing.T, server, target, headers, body string, want int) http.Header {
+	t.Helper()
+	u, err := url.Parse(server)
+	require.NoError(t, err)
+	c, err := net.DialTimeout("tcp", u.Host, time.Second)
+	require.NoError(t, err)
+	defer c.Close()
+	require.NoError(t, c.SetDeadline(time.Now().Add(time.Second)))
+	_, err = fmt.Fprintf(c, "%s HTTP/1.1\r\nHost: %s\r\n%s\r\n\r\n%s", target, u.Host, headers, body)
+	require.NoError(t, err)
+	wire, err := io.ReadAll(c)
+	require.NoError(t, err, "waiting for response and closure: %s %q", target, wire)
+	method, _, _ := strings.Cut(target, " ")
+	resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(wire)), &http.Request{Method: method})
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, want, resp.StatusCode, target)
+	require.True(t, resp.Close, target)
+	if method == "HEAD" || want != 200 {
+		_, rest, ok := bytes.Cut(wire, []byte("\r\n\r\n"))
+		require.True(t, ok)
+		require.Empty(t, rest, target)
+	}
+	return resp.Header
+}
+
+func TestEarlyWriteRejection(t *testing.T) {
+	router := NewRouter(Usecases{
+		GetAd:    func(context.Context, domain.AdID) (usecase.AdDetail, error) { return usecase.AdDetail{}, nil },
+		ListAds:  func(context.Context, usecase.ListAdsRequest) ([]domain.Ad, error) { return nil, nil },
+		DeleteAd: func(context.Context, domain.AdID, domain.UserID) error { return nil },
+	})
+	s := httptest.NewServer(router)
+	defer s.Close()
+	for _, target := range []string{"POST /ads", "POST /ads/import"} {
+		for _, expect := range []string{"", "\r\nExpect: 100-continue"} {
+			incompleteRequest(t, s.URL, target, "Content-Length: 1048577\r\nAuthorization: "+testOwner+expect, "", 413)
+		}
+	}
+	// With space available, reject the key before inspecting the body size.
+	incompleteRequest(t, s.URL, "POST /ads/import", "Content-Length: 1048577\r\nExpect: 100-continue\r\nAuthorization: "+testOwner+"\r\nIdempotency-Key: a/b", "", 400)
+	for _, tc := range []struct{ header, part string }{
+		{"Content-Length: 42", "{"},
+		{"Transfer-Encoding: chunked", "2a\r\n{"},
+		{"Content-Length: 42\r\nExpect: 100-continue", ""},
+	} {
+		incompleteRequest(t, s.URL, "POST /ads/import", tc.header+"\r\nAuthorization: "+testOwner+"\r\nIdempotency-Key: a/b", tc.part, 400)
+		for _, target := range []string{"POST /ads", "POST /ads/import", "DELETE /ads/1"} {
+			for _, auth := range []string{"", "\r\nAuthorization:  \t"} {
+				incompleteRequest(t, s.URL, target, tc.header+auth, tc.part, 401)
+			}
+		}
+	}
+	for _, target := range []string{"GET /ads", "HEAD /ads", "GET /ads/1", "HEAD /ads/1", "GET /health", "HEAD /health", "DELETE /ads/1"} {
+		code := 200
+		if strings.HasPrefix(target, "DELETE") {
+			code = 204
+		}
+		for _, tc := range []struct{ header, part string }{
+			{"Content-Length: 42", "{"}, {"Transfer-Encoding: chunked", "2a\r\n{"}, {"Transfer-Encoding: chunked", "0\r\n\r\n"},
+		} {
+			incompleteRequest(t, s.URL, target, tc.header+"\r\nAuthorization: sample", tc.part, code)
+		}
+	}
+	t.Run("ordinary requests share one connection", func(t *testing.T) {
+		c, err := net.DialTimeout("tcp", s.Listener.Addr().String(), time.Second)
+		require.NoError(t, err)
+		defer c.Close()
+		require.NoError(t, c.SetDeadline(time.Now().Add(2*time.Second)))
+		rd := bufio.NewReader(c)
+		for _, tc := range []struct {
+			target, auth string
+			code         int
+		}{
+			{"POST /ads", "", 401}, {"POST /ads/import", "", 401}, {"GET /ads", "", 200}, {"HEAD /ads/1", "", 200}, {"DELETE /ads/1", "\r\nAuthorization: sample", 204}, {"GET /health", "", 200},
+		} {
+			_, err = fmt.Fprintf(c, "%s HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0%s\r\n\r\n", tc.target, tc.auth)
+			require.NoError(t, err)
+			m, _, _ := strings.Cut(tc.target, " ")
+			resp, err := http.ReadResponse(rd, &http.Request{Method: m})
+			require.NoError(t, err)
+			require.Equal(t, tc.code, resp.StatusCode)
+			require.False(t, resp.Close)
+			_, err = io.Copy(io.Discard, resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+		}
+	})
+	for _, method := range []string{"POST", "GET", "DELETE"} {
+		r := httptest.NewRequest(method, "/ads/1", strings.NewReader("x"))
+		if method == "POST" {
+			r.URL.Path = "/ads"
+		}
+		r.ProtoMajor = 2
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		require.Empty(t, w.Header().Values("Connection"))
+	}
+}
+
+// Hold a successful EOF until the handler deadline has fired. Only the
+// virtual clock advances, so the test covers the boundary without real sleeps.
+type delayedEOF struct{ io.ReadCloser }
+
+func (b delayedEOF) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		time.Sleep(writeBudget)
+		synctest.Wait()
+	}
+	return n, err
+}
+
+func TestImportUploadDeadline(t *testing.T) {
+	require.Equal(t, 10*time.Second, writeBudget)
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		h := newImportHandler(func(context.Context, usecase.ImportAdsRequest) ([]domain.AdID, error) {
+			calls++
+			return nil, nil
+		})
+		handler := middleware.RequireAuth(http.HandlerFunc(h.serve))
+		for _, tc := range []struct {
+			body   string
+			status int
+			retry  string
+		}{
+			{`{"ads":[{}]}`, 503, "1"},
+			{`{"ads":[`, 400, ""},
+		} {
+			r := httptest.NewRequest("POST", "/ads/import", strings.NewReader(tc.body))
+			r.Header.Set("Authorization", testOwner)
+			r.Body = delayedEOF{r.Body}
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			require.Equal(t, tc.status, w.Code, "completed upload %s", tc.body)
+			require.Equal(t, tc.retry, w.Header().Get("Retry-After"))
+			require.Empty(t, w.Body.Bytes())
+			require.Empty(t, w.Header().Values("Connection"))
+			require.Zero(t, calls)
+			require.Empty(t, h.uploads)
+			require.Empty(t, h.writes)
+		}
+	})
+	var calls atomic.Int32
+	h := NewRouter(Usecases{ImportAds: func(context.Context, usecase.ImportAdsRequest) ([]domain.AdID, error) {
+		calls.Add(1)
+		return []domain.AdID{42}, nil
+	}, CreateAd: func(ctx context.Context, req usecase.CreateAdRequest) (domain.AdID, error) {
+		calls.Add(1)
+		return 42, nil
+	}})
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 150*time.Millisecond)
+		defer cancel()
+		h.ServeHTTP(w, r.WithContext(ctx))
+	}))
+	defer s.Close()
+	for _, path := range []string{"/ads", "/ads/import"} {
+		for _, owner := range []string{testOwner, "invalid"} {
+			incompleteRequest(t, s.URL, "POST "+path, "Content-Length: 42\r\nAuthorization: "+owner, "!", 408)
+		}
+		incompleteRequest(t, s.URL, "POST "+path, "Authorization: "+testOwner+"\r\nTransfer-Encoding: chunked", "3\r\n{", 408)
+		incompleteRequest(t, s.URL, "POST "+path, "Authorization: "+testOwner+"\r\nTransfer-Encoding: chunked", "100002\r\n"+strings.Repeat("x", 1<<20+1), 413)
+	}
+	require.Zero(t, calls.Load())
+	// A completed upload must clear the earlier socket deadline. Keep the
+	// connection idle past that deadline, then use it again.
+	c, err := net.DialTimeout("tcp", s.Listener.Addr().String(), time.Second)
+	require.NoError(t, err)
+	defer c.Close()
+	require.NoError(t, c.SetDeadline(time.Now().Add(3*time.Second)))
+	rd := bufio.NewReader(c)
+	for _, path := range []string{"/ads", "/ads/import", "/ads"} {
+		b := zeroAd
+		if path == "/ads/import" {
+			b = `{"ads":[{}]}`
+		}
+		_, err = fmt.Fprintf(c, "POST %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: %s\r\nContent-Length: %d\r\n\r\n%s", path, testOwner, len(b), b)
+		require.NoError(t, err)
+		resp, err := http.ReadResponse(rd, nil)
+		require.NoError(t, err)
+		require.Equal(t, 201, resp.StatusCode)
+		_, err = io.Copy(io.Discard, resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		time.Sleep(200 * time.Millisecond)
+	}
+	require.Equal(t, int32(3), calls.Load())
+}

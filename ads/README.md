@@ -4,6 +4,24 @@
 [Delete an ad](#deleting-an-ad) · [Run tests](#run-the-tests) ·
 [OpenAPI reference](internal/cmd/ads-api/specs/openapi.yaml)
 
+Send `GET`, `HEAD` and `DELETE` without a body. If you send one, the server
+can reply without reading it and close the HTTP/1 connection. It also closes
+the connection when it rejects an upload before reading the body.
+
+## Filtering by price
+
+To find ads priced between €50 and €100, send both bounds in whole cents.
+An ad priced at either limit is included.
+
+```sh
+curl -fsS 'http://127.0.0.1:8080/ads?min_price_cents=5000&max_price_cents=10000'
+```
+
+Omit a bound, leave it empty or set it to zero to disable it. Two nonzero
+bounds in reverse order give an empty list. Both filters accept signed 64-bit
+integers, including negative values for compatibility. Fractions and numbers
+outside that range return `400`. Keep prices as integers to preserve every cent.
+
 ## Looking up an ad
 
 `GET /ads/{adID}` returns one ad with a UTC timestamp. The API looks up the
@@ -52,6 +70,19 @@ Both methods use one primary-key lookup for a valid ID. Invalid IDs, missing
 ads and database failures skip the seller lookup. To check that the
 API is running, use `GET /health`. It skips both lookups.
 
+## Creating an ad
+
+Send one JSON object to `POST /ads` with the owner's UUID in `Authorization`.
+Include `title`, `price_cents` and `photo_url`. An empty string or zero is
+valid. Omitting a field or sending `null` now returns `400`. See the
+[creation example](../README.md#api). Each successful request creates a
+new ad, even if you send an `Idempotency-Key`.
+
+Both POST routes now accept one JSON document up to 1 MiB, including
+whitespace. The API rejects extra JSON values and NUL characters in text
+with `400`. Uploads that stall past 10 seconds get `408`. A body over the
+limit gets `413`. Neither error writes an ad.
+
 ## Importing ads
 
 Send one JSON object to `POST /ads/import` with `Content-Type: application/json`.
@@ -72,28 +103,167 @@ to every ad. Leave `user_id` out of the body and use whole euro cents for
 On success, `201` returns the new IDs in the order you sent the ads.
 For example, in `{"ids":[1,2]}`, ID 1 belongs to the bike and ID 2 to the helmet.
 
-**Check what was saved before retrying.** Each ad is saved separately.
-If the helmet fails, the bike stays published. The API stops at the first
-write error and returns `500` with no IDs. Resending the batch after an
-error or a lost response can create duplicates.
+**Send at most 500 ads per request.** Split larger files into smaller
+batches. The server saves each batch in one transaction. If a row fails,
+none of that batch is published. Separate requests commit independently.
+
+### Retrying a batch
+
+Choose a fresh `Idempotency-Key` for each batch and save it with the
+request. Use one header with 1 to 128 ASCII letters, digits, dots,
+underscores or hyphens. On a fresh installation, run this twice with
+the same key. Both responses should contain the same IDs.
+
+```sh
+curl -i http://127.0.0.1:8080/ads/import \
+  -H 'Authorization: aaaaaaaa-0000-0000-0000-000000000001' \
+  -H 'Idempotency-Key: catalog-42.batch-1' \
+  -H 'Content-Type: application/json' \
+  -d '{"ads":[{"title":"Bike","price_cents":12000,"photo_url":""}]}'
+```
+
+Upload and storage share ten seconds. A lost reply or a `500` can mean
+the batch committed. For seven days from the first successful import,
+repeat the same owner, key and batch. You get the original IDs in order,
+even if someone has since deleted an ad. A retry never restores that ad.
+The comparison uses decoded fields in ad order, so whitespace and
+object field order do not matter. Keys are case sensitive.
+
+**Without a key, check the saved ads before resending.** Resubmitting
+can create duplicates. The same risk applies after the retry window.
+Never recycle a key. The server does not retry imports for you.
+`POST /ads` ignores this header.
 
 | Status | What to check |
 | --- | --- |
 | `401` | The owner header was missing or blank. The API checks it before decoding the body. |
-| `400` | Send a nonempty body. Check the first JSON value for syntax errors, unknown fields and wrong types. No ads were saved. |
-| `500` | Check the owner UUID and look for ads already saved from this batch. |
+| `400` | Send a nonempty body. Check the key, owner UUID, syntax, field names and types. No ads were saved. |
+| `408` | The upload took too long. |
+| `409` | This owner already used the key for different ads. Compare the original request before taking any action. |
+| `413` | Limit the upload to 1 MiB or split the batch. The 501st item takes priority over later input errors. |
+| `500` | The outcome may be uncertain. Check for a completed batch. |
+| `503` | The service is busy, the deadline expired before commit or a lock was unavailable. Wait at least the second specified by `Retry-After`. |
 
-The sample trusts the header. PostgreSQL checks the UUID only when it
-inserts an ad. An invalid, nonblank ID fails on the first insert, but an
-empty batch still returns `201` with `{"ids":[]}`.
+Before reading the body, the API checks the owner header, available
+capacity, the key and the declared size, in that order.
 
-Send each field once. The decoder treats `Title` and `title` as the same
-field and ignores anything after the first JSON value. Check the array
-before submitting it.
+Each process accepts eight simultaneous import uploads and reserves at
+most two of its ten database connections for imports. Extra requests get
+`503` immediately, even for an empty or malformed body. A request may
+also get `503` if both slots fill while it uploads. A slow sender can tie
+up an upload slot for ten seconds. Manual creation uses neither limit.
+
+Send only one `ads` field. Repeating it, even with a change of case,
+returns `400`.
+
+The sample trusts the header. A nonempty batch with an invalid owner UUID
+now returns `400`. An empty batch without a key accepts any nonblank owner
+and returns `201` with `{"ids":[]}`. With a key, even an empty batch
+requires a valid UUID and reserves the key. Anyone who can supply another
+owner's UUID can reserve their keys or replay a known request. Restrict
+access to trusted callers and rate limit uploads.
+
+Send each field at most once. The decoder treats `Title` and `title` as
+the same field. Check the array before submitting it.
 
 - `{"ads":null}`, `{"ads":[]}`, `{}` and a JSON `null` body create no ads.
 - `{"ads":[null]}` and `{"ads":[{}]}` each create **one ad** with empty
   strings and a zero price. Missing or null fields also use these defaults.
+
+### Rolling out retries
+
+New databases run [migration 003](internal/cmd/ads-api/dao/postgres/migrations/003_import_receipts.sql)
+at first startup. Existing volumes need a separate upgrade. Keep keyed
+imports off until the database and every server have been upgraded.
+Without 003, keyed requests fail with `500`. Unkeyed imports still work.
+Old servers ignore the header and can create duplicates.
+
+1. Check clients for trailing JSON, repeated arrays, oversized batches
+   and invalid owners. Reconcile earlier partial imports and back up ads.
+2. Pause imports, including direct access to each instance. Check the
+   schema, apply 003 once and deploy compatible servers. Reapplying 003
+   fails because the table already exists. Do not reset the database.
+3. Try one batch and replay it. Verify the same IDs and a single set
+   of rows. Check large price filters, detail reads and owner-only
+   deletion before restoring traffic. Watch latency, `503` and `500`
+   responses. Stop on a mismatch or unexplained error increase.
+
+Roll forward or stay offline if the previous version lacks the signed
+price fix. Keep imports offline until every instance understands the
+same receipt format. Shutdown allows five seconds, so interrupted
+requests can still need reconciliation. A database lock can outlive
+the caller while PostgreSQL processes cancellation.
+
+Each receipt stores the owner UUID, hashes of the key and batch, the item
+count, completion time, ordered IDs and a checksum. This lets you
+import identical ads in different batches and retry safely across restarts.
+Checking ad contents alone would
+discard intentional repeats. The checksum catches accidental damage.
+A missing row, changed lookup key or privileged database rewrite can
+defeat replay protection.
+
+Back up and restore ads and receipts together. Before cleanup, pause
+imports, confirm the database clock and reconcile uncertain writes.
+Agree on retention and erasure with the data owner. Run the
+[cleanup query](internal/cmd/ads-api/dao/postgres/expire_receipts.sql)
+as a separate maintenance operation. It removes up to 500 intact,
+unlocked receipts older than eight days per run. Check the affected
+count and investigate incomplete or damaged records before resuming.
+There is no automatic cleanup.
+
+Alert on `invalid import receipt` at error level. Pause imports and
+compare affected rows with a protected backup before repairing them.
+Do not bypass a damaged receipt with a new key. The message contains
+no customer data. Each router allows one log write at a time and waits
+a minute after it completes before reporting again. A blocked log sink
+or shutdown can hide incidents, so monitor HTTP errors separately.
+
+### Upgrading an existing Compose database
+
+Use this procedure **before** running `docker compose up` on an existing
+sample. The Postgres image stores data in an anonymous volume. Running
+`down` followed by `up` can attach a new, empty database. Rebuilding
+alone never runs initialization scripts on existing data.
+
+These steps assume the stock PostgreSQL 16 sample and exclusive access to
+its Docker daemon and project. Use Python 3, recent Docker Compose v2 and
+the same checkout location, project name and Docker context throughout.
+Stop all writers and disable restarts. Keep the original database running.
+Confirm the expected ads and volume against your own records first.
+
+```sh
+set -eu
+docker compose stop ads-api
+docker compose exec -T ads-database psql -X -U ads -d ads \
+  -c 'SELECT count(*), max(id) FROM ads'
+volume=$(python3 ads/upgrade.py capture)
+printf 'Original database volume %s\n' "$volume"
+```
+
+Save the volume name separately. Make and verify a backup outside that
+volume. For example, use `pg_dump -Fc` and restore the dump on a separate,
+empty PostgreSQL instance. Compare the rows, IDs and sequence state. If
+the volume is unknown, data is missing or any check fails, keep traffic
+off. Find the original volume or reconcile a verified backup offline.
+Never capture a replacement ID to bypass a mismatch.
+
+After verifying the backup, run these commands from the same shell.
+The [upgrade script](upgrade.py) checks the running database, table
+layout and version before recreating the container. It refuses a
+downgrade and checks the original volume again before applying 003 in
+one transaction. Use `migrate` only on a database that still needs 003.
+
+```sh
+set -eu
+python3 ads/upgrade.py recreate "$volume"
+python3 ads/upgrade.py migrate "$volume"
+docker compose exec -T ads-database psql -X -U ads -d ads \
+  -c 'SELECT count(*), max(id) FROM ads' -c '\d import_receipts'
+```
+
+Compare those results with the original data. Start the APIs with
+`docker compose up -d --build --wait` only after the checks pass.
+Keep outside writers blocked until the replay and read checks above pass.
 
 ## Deleting an ad
 
@@ -106,9 +276,8 @@ The [OpenAPI contract](internal/cmd/ads-api/specs/openapi.yaml) describes the
 request. Use the sample's raw owner UUID in `Authorization`. The sample trusts
 this value, and public reads expose owner IDs.
 
-> **Run the examples on an isolated host.** Compose publishes API port 8080
-> and database port 5432 without specifying a host address. The loopback URL
-> in the example only controls where curl connects. See [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/#setting-the-default-bind-address-for-containers).
+> Run examples on an isolated host. The sample publishes the API and
+> PostgreSQL on loopback. Other local processes can still access both.
 
 | Status | Meaning |
 | --- | --- |
@@ -127,7 +296,7 @@ Build from a clean checkout on an isolated host. The shared build rules admit
 module files and non-test Go sources under `ads/`, `common/` and `users/`. Keep
 local Go files out of those directories when building images.
 
-From the repository root, run `docker compose up -d --build --wait` to build
+For a fresh installation, run `docker compose up -d --build --wait` to build
 the [sample stack](../README.md#launching-the-stack) and wait for its health checks.
 The example requires curl and Python 3. It creates a disposable listing and uses
 only the ID returned by that request. Expect `204` followed by `404`.
@@ -208,7 +377,8 @@ up its entire five-second shutdown window.
 
 Update strict JSON decoders to accept the new nullable field before rollout.
 Consumers should tolerate an absent field during a mixed deployment or rollback.
-Reverting the ads binary and Compose configuration requires no database migration.
+Username lookup itself requires no schema change. For a rollback, keep
+the signed price filters and [import safeguards](#rolling-out-retries).
 
 ## Run the tests
 
@@ -218,8 +388,11 @@ requests canceled before execution and error mapping. Database tests skip
 when `ADS_TEST_DATABASE_URL` is unset. Use `-v` to see the skip reason.
 
 `TestHeadAd` checks the bytes sent over HTTP and counts seller lookups.
-`TestImportAdsBody` checks which inputs reach the create operation.
+`TestImportAdsBody` checks which inputs reach the import operation.
 `TestHandlerImportAds` checks ID order and what happens when a write fails.
+The PostgreSQL tests check atomicity, competing retries, canceled uploads,
+lost commit replies, recovery after shutdown and cleanup on seeded data.
+They also time list and detail reads while both import writes are blocked.
 
 ### PostgreSQL tests
 
@@ -287,15 +460,29 @@ writes and recovery.
 The [Go and PostgreSQL job](../.github/workflows/ci.yml) runs on pull requests
 and pushes to `main`.
 
-1. Check modules and formatting, run `go vet`, build without cgo and test the
-   result checker.
-2. Export the shared Docker build context and compare the files with the
-   expected module files and non-test Go sources. Compile both services from
-   the exported files. This checks the file filter without starting containers
-   for the two APIs.
-3. Run the race suite against a disposable PostgreSQL 16 database. Confirm
-   the test role can create schemas and temporary tables without superuser
-   privileges, no delete or cancellation schemas remain and the module files are unchanged.
+1. Check Go 1.26.12, dependencies, formatting, `go vet`, compilation,
+   OpenAPI examples and the result checker. Run `govulncheck` on the
+   source with tests and verify detection in source and binary modes.
+2. Export the Docker build context, compare it with the expected files
+   and compile both APIs from those exact inputs.
+3. Run the race suite against PostgreSQL 16 with a non-superuser role.
+   Check for stray schemas and module changes even on test failure.
+4. Build both [Compose targets](../Dockerfile) without cache. Inspect the
+   compiler and scan the two actual executables. Verify the Trivy image
+   signature and scan both Alpine runtimes for high and critical findings,
+   including those without a fix. A test inventory checks that the same
+   scanner and database recognize a known issue.
+5. Delay fresh database initialization to verify TCP startup ordering.
+   Check seller lookup, price precision, import rollback and replay.
+   Rehearse the upgrade on a populated anonymous volume and verify that
+   unsafe volume, schema and version changes are rejected.
+
+The [image checks](../.github/ci/images.sh) need an isolated Linux Docker
+daemon. They create and remove disposable projects and volumes.
+Compose uses the shared build for both services. It does not use the
+original users Dockerfile. Signed package updates and advisory data can
+change between runs. Retain the exact tested images before deployment.
+Database operators must assess the PostgreSQL image separately.
 
 To run the checker tests and race suite locally, keep the disposable
 database running and set `ADS_TEST_DATABASE_URL` as above. From the repository
@@ -307,10 +494,10 @@ root, use Bash and Python 3.
 ```
 
 The [result checker](../.github/ci/check_tests.py) matches the package list
-from Go and requires each database scenario above to pass. It rejects skipped
+from Go and requires the critical API, database and shutdown tests to pass. It rejects skipped
 tests, incomplete results and packages with test files that run no tests.
 Packages without test files may skip. When adding or renaming an integration
-case, update both `REQUIRED` and the independent `CASES` fixture in the
+case, update both `REQUIRED` and the independent `CONTRACTS` fixture in the
 [checker tests](../.github/ci/test_check_tests.py). The [test script](../.github/ci/run-tests.sh)
 sets `GOFLAGS=-mod=readonly` so local test filters cannot silently reduce
 coverage. A failure from either Go or the checker fails the job. The checker

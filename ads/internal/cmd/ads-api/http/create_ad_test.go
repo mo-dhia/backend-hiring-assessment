@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -52,7 +53,7 @@ func TestHandlerCreateAd(t *testing.T) {
 		})
 		defer srv.Close()
 
-		resp := postJSON(t, srv.URL+"/ads", validBody, "user-1")
+		resp := postJSON(t, srv.URL+"/ads", validBody, testOwner)
 		defer resp.Body.Close()
 
 		assert.Equal(t, http.StatusCreated, resp.StatusCode)
@@ -71,11 +72,11 @@ func TestHandlerCreateAd(t *testing.T) {
 		})
 		defer srv.Close()
 
-		resp := postJSON(t, srv.URL+"/ads", validBody, "user-42")
+		resp := postJSON(t, srv.URL+"/ads", validBody, testOwner)
 		defer resp.Body.Close()
 
 		assert.Equal(t, http.StatusCreated, resp.StatusCode)
-		assert.Equal(t, domain.UserID("user-42"), received.OwnerID)
+		assert.Equal(t, domain.UserID(testOwner), received.OwnerID)
 		assert.Equal(t, "mountain bike", received.Title)
 		assert.Equal(t, int64(15000), received.PriceCents)
 		assert.Equal(t, "https://example.com/bike.jpg", received.PhotoURL)
@@ -104,7 +105,7 @@ func TestHandlerCreateAd(t *testing.T) {
 		req, err := http.NewRequest(http.MethodPost, srv.URL+"/ads", bytes.NewBufferString("not json"))
 		require.NoError(t, err)
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "user-1")
+		req.Header.Set("Authorization", testOwner)
 
 		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
@@ -119,9 +120,85 @@ func TestHandlerCreateAd(t *testing.T) {
 		})
 		defer srv.Close()
 
-		resp := postJSON(t, srv.URL+"/ads", validBody, "user-1")
+		resp := postJSON(t, srv.URL+"/ads", validBody, testOwner)
 		defer resp.Body.Close()
 
 		assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
 	})
+}
+
+const testOwner = "aaaaaaaa-0000-0000-0000-000000000001"
+const zeroAd = `{"title":"","price_cents":0,"photo_url":""}`
+
+func TestCreateBody(t *testing.T) {
+	var calls int
+	router := NewRouter(Usecases{CreateAd: func(ctx context.Context, req usecase.CreateAdRequest) (domain.AdID, error) {
+		calls++
+		require.Equal(t, usecase.CreateAdRequest{OwnerID: testOwner}, req)
+		return 7, nil
+	}})
+	for _, tc := range []struct {
+		body, owner string
+		want        int
+	}{
+		{zeroAd, testOwner, 201}, {zeroAd + " ", testOwner, 201},
+		{zeroAd, "invalid", 400}, {zeroAd, " \t ", 401},
+		{"", testOwner, 400}, {"null", testOwner, 400}, {"{}", testOwner, 400},
+		{`{"price_cents":0,"photo_url":""}`, testOwner, 400},
+		{`{"title":"","photo_url":""}`, testOwner, 400},
+		{`{"title":"","price_cents":0}`, testOwner, 400},
+		{`{"title":"","title":null,"price_cents":0,"photo_url":""}`, testOwner, 400},
+		{`{"title":"","price_cents":null,"photo_url":""}`, testOwner, 400},
+		{`{"title":"","price_cents":0,"photo_url":null}`, testOwner, 400},
+		{`{"title":"","price_cents":0,"photo_url":"","extra":1}`, testOwner, 400},
+		{`{"title":"\u0000","price_cents":0,"photo_url":""}`, testOwner, 400},
+		{`{"title":"","price_cents":0,"photo_url":"\u0000"}`, testOwner, 400},
+		{zeroAd + zeroAd, testOwner, 400}, {zeroAd + "x", testOwner, 400},
+		{zeroAd + strings.Repeat(" ", (1<<20)-len(zeroAd)), testOwner, 201},
+		{zeroAd + strings.Repeat(" ", (1<<20)+1-len(zeroAd)), testOwner, 413},
+		{strings.Replace(zeroAd, ":0", ":9223372036854775808", 1), testOwner, 400},
+		{strings.Replace(zeroAd, ":0", ":-9223372036854775809", 1), testOwner, 400},
+	} {
+		before := calls
+		req := httptest.NewRequest("POST", "/ads", strings.NewReader(tc.body))
+		req.Header.Set("Authorization", tc.owner)
+		req.Header.Set("Idempotency-Key", "ignored")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		require.Equal(t, tc.want, w.Code, "%.90s", tc.body)
+		if tc.want == 201 {
+			require.Equal(t, before+1, calls)
+			require.JSONEq(t, `{"id":7}`, w.Body.String())
+		} else {
+			require.Equal(t, before, calls)
+			require.Empty(t, w.Body.Bytes())
+		}
+	}
+}
+
+func TestWriteCallerContext(t *testing.T) {
+	var owners []domain.UserID
+	create := func(_ context.Context, r usecase.CreateAdRequest) (domain.AdID, error) {
+		owners = append(owners, r.OwnerID)
+		return 1, nil
+	}
+	for _, tc := range []struct {
+		fn   http.Handler
+		body string
+	}{
+		{handlerCreateAd(create), zeroAd}, {handlerImportAds(func(_ context.Context, r usecase.ImportAdsRequest) ([]domain.AdID, error) {
+			owners = append(owners, r.OwnerID)
+			return []domain.AdID{1}, nil
+		}), `{"ads":[{}]}`},
+	} {
+		r := httptest.NewRequest("POST", "/ads", strings.NewReader(tc.body))
+		r.Header.Set("Authorization", "  "+testOwner+"\t")
+		w := httptest.NewRecorder()
+		middleware.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.Header.Set("Authorization", "bbbbbbbb-0000-0000-0000-000000000002")
+			tc.fn.ServeHTTP(w, r)
+		})).ServeHTTP(w, r)
+		require.Equal(t, 201, w.Code)
+	}
+	require.Equal(t, []domain.UserID{testOwner, testOwner}, owners)
 }

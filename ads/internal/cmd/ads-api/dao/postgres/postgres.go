@@ -5,8 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"regexp"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -69,13 +67,13 @@ func (d *DAO) runner() queryRunner {
 	return d.db
 }
 
-// Begin opens a transaction. Every call made on the returned Tx is part of it, and the caller must end it with Commit or Rollback.
+// Begin opens a READ COMMITTED transaction. Every call made on the returned Tx is part of it, and the caller must end it with Commit or Rollback.
 func (d *DAO) Begin(ctx context.Context) (adsdao.Tx, error) {
 	if d.tx != nil {
 		return nil, errors.New("unable to open a nested transaction")
 	}
 
-	tx, err := d.db.BeginTx(ctx, nil)
+	tx, err := d.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return nil, fmt.Errorf("unable to begin transaction: %w", err)
 	}
@@ -115,8 +113,8 @@ func (d *DAO) SearchAds(ctx context.Context, req adsdao.SearchAdsRequest) ([]dom
 		SELECT ` + adColumns + `
 		FROM ads
 		WHERE ($1 = '' OR user_id::text = $1)
-		  AND ($2 = 0 OR price_cents >= $2)
-		  AND ($3 = 0 OR price_cents <= $3)
+		  AND ($2::bigint = 0 OR price_cents >= $2)
+		  AND ($3::bigint = 0 OR price_cents <= $3)
 		  AND ($4 = '' OR title ILIKE '%' || $4 || '%')`
 
 	rows, err := d.runner().QueryContext(ctx, query,
@@ -159,22 +157,11 @@ func (d *DAO) GetAdByID(ctx context.Context, id domain.AdID) (domain.Ad, error) 
 	return ad, nil
 }
 
-// PostgreSQL accepts optional hyphens between groups of four hex digits
-// and optional braces around the entire UUID.
-var uuidGroups = regexp.MustCompile(`^[[:xdigit:]]{4}(-?[[:xdigit:]]{4}){7}$`)
-
-func validOwnerUUID(raw string) bool {
-	if strings.HasPrefix(raw, "{") && strings.HasSuffix(raw, "}") {
-		raw = raw[1 : len(raw)-1]
-	}
-	return uuidGroups.MatchString(raw)
-}
-
 // DeleteAdByID deletes an ad only when it belongs to ownerID.
 func (d *DAO) DeleteAdByID(ctx context.Context, id domain.AdID, ownerID domain.UserID) error {
 	// PostgreSQL can reject invalid text bytes before executing SQL, which
 	// would abort a caller's transaction even if the query checked the UUID.
-	if !validOwnerUUID(ownerID.String()) {
+	if !domain.ValidOwnerUUID(ownerID) {
 		return adsdao.ErrNotFound
 	}
 

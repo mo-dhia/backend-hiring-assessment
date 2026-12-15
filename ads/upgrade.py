@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Upgrade the sample Compose database during exclusive maintenance."""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SERVICE = "ads-database"
+MIGRATION = ROOT / "ads/internal/cmd/ads-api/dao/postgres/migrations/003_import_receipts.sql"
+# Run this check again inside the migration transaction. Never create receipts
+# in an empty database, a different project or a modified table layout.
+CHECK = """
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '30s';
+SET LOCAL search_path = public;
+DO $$
+BEGIN
+    IF current_database() <> 'ads' OR current_schema() <> 'public'
+       OR NOT EXISTS (SELECT FROM pg_class WHERE oid = to_regclass('public.ads')
+                      AND relkind = 'r') THEN
+        RAISE EXCEPTION 'missing stock ads table';
+    END IF;
+    IF (SELECT array_agg(column_name || ':' || data_type || ':' || is_nullable ORDER BY ordinal_position)
+        FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'ads')
+        IS DISTINCT FROM ARRAY['id:bigint:NO','title:text:NO','price_cents:bigint:NO',
+            'photo_url:text:NO','user_id:uuid:NO','created_at:timestamp with time zone:NO']
+       OR pg_get_serial_sequence('public.ads','id') IS DISTINCT FROM 'public.ads_id_seq'
+       OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid = to_regclass('public.ads')
+                      AND contype = 'p' AND pg_get_constraintdef(oid) = 'PRIMARY KEY (id)')
+       OR (SELECT count(*) FROM information_schema.columns
+           WHERE table_schema='public' AND table_name='ads' AND
+           ((column_name='id' AND column_default = 'nextval(''ads_id_seq''::regclass)')
+            OR (column_name='created_at' AND column_default='now()'))) <> 2 THEN
+        RAISE EXCEPTION 'incompatible ads schema';
+    END IF;
+END $$;
+"""
+
+
+def docker(*args, sql=None):
+    return subprocess.run(["docker", *args], check=True, text=True, input=sql,
+                          stdout=subprocess.PIPE, cwd=ROOT, timeout=150).stdout.strip()
+
+
+def database():
+    ids = docker("compose", "ps", "-q", "--status", "running", SERVICE).splitlines()
+    if len(ids) != 1:
+        sys.exit("Expected one running ads-database container")
+    info = json.loads(docker("inspect", ids[0]))[0]
+    mounts = [m for m in info["Mounts"] if m["Destination"] == "/var/lib/postgresql/data"]
+    if len(mounts) != 1 or mounts[0]["Type"] != "volume" or not mounts[0].get("Name"):
+        sys.exit("Expected one PostgreSQL data volume")
+    return info, mounts[0]["Name"]
+
+
+def query(container, sql):
+    return docker("exec", "-i", container, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
+                  "-1", "-U", "ads", "-d", "ads", sql=sql)
+
+
+def target_version():
+    image = json.loads(docker("compose", "config", "--format", "json"))["services"][SERVICE]["image"]
+    if not re.fullmatch(r"postgres:16-alpine@sha256:[0-9a-f]{64}", image):
+        sys.exit("Expected a pinned PostgreSQL 16 image")
+    version = docker("run", "--rm", "--network", "none", image, "postgres", "--version")
+    match = re.fullmatch(r"postgres \(PostgreSQL\) 16\.(\d+)(?: .*)?", version)
+    if not match:
+        sys.exit("Cannot verify PostgreSQL 16 target version")
+    return image, 160000 + int(match[1])
+
+
+def check(expected, image, target, *, replaced=False):
+    if docker("compose", "ps", "-q", "--status", "running", "ads-api"):
+        sys.exit("Stop ads-api before database maintenance")
+    info, name = database()
+    if expected and name != expected:
+        sys.exit("Data volume mismatch, keep writers stopped")
+    cid = info["Id"]
+    raw = query(cid, "SHOW server_version_num;")
+    if not re.fullmatch(r"16[0-9]{4}", raw):
+        sys.exit("Cannot verify PostgreSQL 16 source version")
+    print(f"Database {cid} volume {name} source {raw} target {target}", file=sys.stderr)
+    if int(raw) > target:
+        sys.exit("Refusing PostgreSQL downgrade")
+    if replaced:
+        wanted = docker("image", "inspect", image, "--format", "{{.Id}}")
+        if int(raw) != target or info["Image"] != wanted:
+            sys.exit("Running database does not match target")
+    query(cid, CHECK)
+    return cid, name
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["capture", "recreate", "migrate"])
+    parser.add_argument("volume", nargs="?")
+    args = parser.parse_args()
+    if args.action != "capture" and not args.volume:
+        parser.error("Expected the original volume name")
+    image, target = target_version()
+    cid, name = check(args.volume, image, target, replaced=args.action == "migrate")
+    if args.action == "capture":
+        print(name)
+    elif args.action == "recreate":
+        docker("compose", "up", "-d", "--no-deps", "--force-recreate", "--wait",
+               "--wait-timeout", "90", SERVICE)
+        check(name, image, target, replaced=True)
+    else:
+        query(cid, CHECK + MIGRATION.read_text())
+
+
+if __name__ == "__main__":
+    main()
