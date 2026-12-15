@@ -618,50 +618,13 @@ writes and recovery.
 
 ## Continuous integration
 
-The [Go and PostgreSQL job](../.github/workflows/ci.yml) runs on pull requests
-and pushes to `main`.
+[CI](../.github/workflows/ci.yml) runs on pull requests and pushes to `main`.
+It checks the build, formatting, vet, OpenAPI examples and Go vulnerabilities.
+The race suite uses a disposable PostgreSQL database. CI rejects skipped tests,
+missing database suites and leftover schemas. To repeat the suite, set
+`ADS_TEST_DATABASE_URL` as above and run `bash .github/ci/run-tests.sh`.
 
-1. Check Go 1.26.12, dependencies, formatting, `go vet`, compilation,
-   OpenAPI examples and the result checker. Run `govulncheck` on the
-   source with tests and verify detection in source and binary modes.
-2. Export the Docker build context, compare it with the expected files
-   and compile both APIs from those exact inputs.
-3. Run the race suite against PostgreSQL 16 with a non-superuser role.
-   Check for stray schemas and module changes even on test failure.
-4. Build both [Compose targets](../Dockerfile) without cache. Inspect the
-   compiler and scan the two actual executables. Verify the Trivy image
-   signature and scan both Alpine runtimes for high and critical findings,
-   including those without a fix. A test inventory checks that the same
-   scanner and database recognize a known issue.
-5. Delay fresh database initialization to verify TCP startup ordering.
-   Check seller lookup, price precision, import rollback and replay.
-   Rehearse the upgrade on a populated anonymous volume and verify that
-   unsafe volume, schema and version changes are rejected. On fresh and
-   upgraded volumes check five manual successes, a sixth refusal, import
-   independence and quota persistence after restart.
-
-The [image checks](../.github/ci/images.sh) need an isolated Linux Docker
-daemon. They create and remove disposable projects and volumes.
-Compose uses the shared build for both services. It does not use the
-original users Dockerfile. Signed package updates and advisory data can
-change between runs. Retain the exact tested images before deployment.
-Database operators must assess the PostgreSQL image separately.
-
-To run the checker tests and race suite locally, keep the disposable
-database running and set `ADS_TEST_DATABASE_URL` as above. From the repository
-root, use Bash and Python 3.
-
-```bash
-(cd .github/ci && python3 -B -m unittest -v) &&
-  bash .github/ci/run-tests.sh
-```
-
-The [result checker](../.github/ci/check_tests.py) matches the package list
-from Go and requires the critical API, database and shutdown tests to pass. It rejects skipped
-tests, incomplete results and packages with test files that run no tests.
-Packages without test files may skip. When adding or renaming an integration
-case, update both `REQUIRED` and the independent `CONTRACTS` fixture in the
-[checker tests](../.github/ci/test_check_tests.py). The [test script](../.github/ci/run-tests.sh)
-sets `GOFLAGS=-mod=readonly` so local test filters cannot silently reduce
-coverage. A failure from either Go or the checker fails the job. The checker
-prints logs until Go finishes so other packages can complete their cleanup.
+The [image check](../.github/ci/images.sh) builds both services, scans their
+binaries and runtime packages, and tests a fresh stack and a populated database.
+Run it on an isolated Linux Docker daemon. Update pinned image digests when
+patches are available.
