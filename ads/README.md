@@ -132,7 +132,7 @@ Neither that field nor response delivery determines the quota.
 A slow commit shortens the time an ad counts after it becomes visible.
 For example, a two-minute commit delay could let six ads become visible
 within 24 hours of the first commit. Before rollout, Product must accept
-the recorded timestamp, deletion rule and upgrade pause in writing. If
+the recorded timestamp, deletion rule and cutover date. If
 the limit must start from committed visibility, hold the rollout.
 
 ## Importing ads
@@ -286,7 +286,7 @@ Block incoming writes, including queued work. Drain all writers, disable
 restarts, resolve uncertain commits and verify the database clock. Keep
 the original database running. Confirm the expected ads and volume
 against your own records first. Plan for an API interruption during the
-upgrade, followed by 24 hours without manual posting.
+upgrade. Decide whether the limit must cover earlier posts.
 
 ```sh
 set -eu
@@ -329,10 +329,10 @@ python3 ads/upgrade.py migrate "$volume"
 ```
 
 If 003 is installed and 004 is still missing, run this next. Stop if
-the tables disagree with your migration history.
+the tables disagree with your migration history. Use `--start-now` only for an approved prospective start.
 
 ```sh
-python3 ads/upgrade.py quota "$volume"
+python3 ads/upgrade.py quota "$volume" --start-now
 ```
 
 Verify the upgraded database, including any previously installed tables.
@@ -349,27 +349,17 @@ the schema.
 
 ### Manual publication history
 
-Check the recorded `opens_at` before restarting. The `quota` command
-sets it 24 elapsed hours ahead even on an existing volume that still
-looks new. Surviving ads mix imports with manual posts and omit deleted
-listings. Starting with an empty allowance history could admit five extra
-posts per owner. Do not shorten the pause or reapply the migration.
+New databases open immediately, regardless of seed data. Use `--start-now`
+only with agreement to count from cutover. Five old posts and five new
+posts may fall in the same day. After 24 hours all applicable history is
+present. Fence all old writers, even during rollback.
 
-After verifying all instances run the enforcing build and the database
-checks pass, start the APIs with `docker compose up -d --build --wait`.
-Keep outside traffic blocked until read and import replay checks pass
-and you verify that a valid manual attempt during the pause returns
-`503` with the remaining delay and leaves the database unchanged. Reads,
-imports and deletes can then resume. Manual posting opens automatically
-at the stored time. A missing migration causes manual writes to fail
-with `500` even when `GET /health` succeeds.
-
-On first startup the stock sample can open immediately. Initialization
-checks for the 100 original seed IDs with historical timestamps, the
-expected sequence state and no receipts. Deletes do not rewind the
-sequence. A reset sequence or incomplete restore makes this evidence
-unreliable. Keep writes closed and recover from a consistent backup
-if the history is uncertain.
+If the previous day counts, first record a full day of manual events across
+all writers or supply authoritative history. Deleted ads and imports make
+reconstruction from surviving rows unreliable. Without that history, omit
+`--start-now` for a conservative 24-hour pause. Respect existing `opens_at`.
+After database verification use `docker compose up -d --build --wait`.
+Check reads, replay and a manual attempt before reopening traffic.
 
 Back up ads, publication events, the opening time and import receipts
 together. Deleting an ad leaves its publication record intact. Agree
@@ -392,9 +382,7 @@ Test five posts, the sixth refusal and an independent import on a disposable
 stack before enabling traffic. Web and mobile owners should verify draft
 recovery and retry behavior. Operations should check clock synchronization,
 pool sizing, lock waits, backups and the opening time after restart.
-For uninterrupted posting, an alternative would require a verified day of
-complete manual history across all writers, including deletions. The
-sample has no such history.
+
 
 Each process admits three manual writes (one per owner), two imports and
 two deletes. This leaves three of ten connections for reads in steady state.

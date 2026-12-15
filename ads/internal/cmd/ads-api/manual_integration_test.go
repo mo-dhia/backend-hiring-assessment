@@ -52,8 +52,6 @@ func setupManual(t *testing.T) *importFixture {
 	data, err := os.ReadFile("dao/postgres/migrations/004_manual_publications.sql")
 	require.NoError(t, err)
 	f.exec(string(data))
-	// Only in this isolated schema, simulate the end of the upgrade pause.
-	f.exec("UPDATE manual_quota_start SET opens_at='epoch'")
 	return f
 }
 

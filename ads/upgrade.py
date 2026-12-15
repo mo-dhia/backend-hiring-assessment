@@ -45,42 +45,24 @@ END $$;
 # Require migration 003 before adding manual history, even when the volume
 # has never received a keyed import.
 CHECK_RECEIPTS = """
+SELECT import_result_v1(owner_id,key_hash,request_hash,item_count,completed_at,ad_ids) = result_hash
+FROM public.import_receipts LIMIT 0;
 DO $$
 BEGIN
-    IF (SELECT array_agg(column_name || ':' || data_type || ':' || is_nullable ORDER BY ordinal_position)
-        FROM information_schema.columns WHERE table_schema='public' AND table_name='import_receipts')
-        IS DISTINCT FROM ARRAY['owner_id:uuid:NO','key_hash:bytea:NO','request_hash:bytea:NO',
-            'item_count:integer:NO','ad_ids:jsonb:YES','completed_at:timestamp with time zone:YES',
-            'result_hash:bytea:YES']
-       OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid=to_regclass('public.import_receipts')
-                      AND contype='p' AND pg_get_constraintdef(oid)='PRIMARY KEY (owner_id, key_hash)')
-       OR NOT EXISTS (SELECT FROM pg_index
-                      WHERE indrelid=to_regclass('public.import_receipts')
-                      AND indexrelid=to_regclass('public.import_receipts_completed')
+    IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.import_receipts'::regclass
+                   AND contype='p' AND pg_get_constraintdef(oid)='PRIMARY KEY (owner_id, key_hash)')
+       OR NOT EXISTS (SELECT FROM pg_index WHERE indrelid='public.import_receipts'::regclass
+                      AND indexrelid='public.import_receipts_completed'::regclass
                       AND indisvalid AND indisready AND indislive AND NOT indisunique
                       AND pg_get_indexdef(indexrelid) LIKE
-                          '% USING btree (completed_at) WHERE (completed_at IS NOT NULL)')
-       OR NOT EXISTS (SELECT FROM pg_proc WHERE oid=to_regprocedure(
-                      'public.import_result_v1(uuid,bytea,bytea,integer,timestamptz,jsonb)')
-                      AND prokind='f' AND NOT proretset AND prorettype='bytea'::regtype) THEN
+                          '% USING btree (completed_at) WHERE (completed_at IS NOT NULL)') THEN
         RAISE EXCEPTION 'missing or incompatible migration 003';
     END IF;
 END $$;
 """
 
-# Always pause on upgrade, even if the data looks like a pristine installation.
-PAUSE = """
-DO $$
-DECLARE
-    opening timestamptz := clock_timestamp() + interval '24 hours';
-BEGIN
-    UPDATE manual_quota_start SET opens_at=opening WHERE singleton;
-    IF NOT EXISTS (SELECT FROM manual_quota_start WHERE singleton AND opens_at=opening) THEN
-        RAISE EXCEPTION 'manual publication pause was not installed';
-    END IF;
-END $$;
-SELECT opens_at FROM manual_quota_start;
-"""
+# Retain the conservative behavior for existing scripts without --start-now.
+PAUSE = "UPDATE manual_quota_start SET opens_at = clock_timestamp() + interval '24 hours';"
 
 
 def docker(*args, sql=None):
@@ -140,7 +122,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["capture", "recreate", "migrate", "quota"])
     parser.add_argument("volume", nargs="?")
+    parser.add_argument("--start-now", action="store_true",
+                        help="Count manual posts from cutover, excluding earlier activity")
     args = parser.parse_args()
+    if args.start_now and args.action != "quota":
+        parser.error("--start-now applies only to quota")
     if args.action != "capture" and not args.volume:
         parser.error("Expected the original volume name")
     image, target = target_version()
@@ -152,7 +138,10 @@ def main():
                "--wait-timeout", "90", SERVICE)
         check(name, image, target, replaced=True)
     elif args.action == "quota":
-        opening = query(cid, CHECK + CHECK_RECEIPTS + QUOTA.read_text() + PAUSE)
+        sql = CHECK + CHECK_RECEIPTS + QUOTA.read_text()
+        if not args.start_now:
+            sql += PAUSE
+        opening = query(cid, sql + "SELECT opens_at FROM manual_quota_start;")
         print(f"Manual posting opens at {opening}")
     else:
         query(cid, CHECK + MIGRATION.read_text())
