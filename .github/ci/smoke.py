@@ -20,6 +20,7 @@ QUOTA = "004_manual_publications.sql"
 DB = "ads-database"
 OWNER = "00000000-0000-0000-0000-000000000002"
 LARGE = 9007199254740993
+MANUAL = {"title": "Manual ad", "price_cents": LARGE, "photo_url": "photo"}
 PAYLOAD = {"ads": [{"title": "large", "price_cents": LARGE}, {"title": "small", "price_cents": 21}]}
 
 
@@ -72,7 +73,7 @@ class Stack:
             headers = {"Authorization": OWNER, "Content-Type": "application/json"}
             if key:
                 headers["Idempotency-Key"] = key
-            if path == "/ads/import":
+            if path in ("/ads", "/ads/import"):
                 http.request("POST", path, json.dumps(body), headers)
             else:
                 http.request("GET", path)
@@ -81,7 +82,14 @@ class Stack:
             assert response.status == status, (status, response.status, raw)
             if status >= 400:
                 assert raw == b""
+                retry = response.headers.get_all("Retry-After")
+                if status in (429, 503):
+                    delay, = retry
+                    assert delay.isdigit() and int(delay) > 0
+                    return int(delay)
+                assert retry is None
                 return None
+            assert response.getheader("Retry-After") is None
             return json.loads(raw)
         finally:
             http.close()
@@ -149,6 +157,52 @@ class Stack:
             (r["id"], r["price_cents"]) for r in rows if r["price_cents"] >= LARGE]
         print("Verified healthy services, seller, large price, atomicity, replay and conflict.")
         return reply
+
+    def rejected_manual(self, status):
+        # Verify the wait against the database clock on both sides of the request.
+        state = """
+            SELECT last_value, is_called FROM ads_id_seq;
+            SELECT jsonb_agg(a ORDER BY id) FROM ads a;
+            SELECT jsonb_agg(r ORDER BY key_hash) FROM import_receipts r;
+        """
+        if status != 500:
+            state += """
+                SELECT opens_at FROM manual_quota_start;
+                SELECT jsonb_agg(p ORDER BY ad_id) FROM manual_publications p;
+            """
+            until = ("SELECT opens_at FROM manual_quota_start" if status == 503 else
+                     f"SELECT min(published_at)+interval '24 hours' FROM manual_publications WHERE owner_id='{OWNER}'")
+            remaining = f"SELECT ceil(extract(epoch FROM (({until})-clock_timestamp())))::bigint"
+            upper = int(self.sql(remaining))
+        before = self.sql(state)
+        delay = self.request(status, "/ads", body=MANUAL)
+        if status != 500:
+            assert int(self.sql(remaining)) <= delay <= upper, "incorrect manual delay"
+        assert self.sql(state) == before, "refused manual write changed state"
+
+    def verify_manual(self, scenario):
+        original = json.loads(self.ads())
+        previous = self.sql("SELECT jsonb_agg(r ORDER BY key_hash) FROM import_receipts r")
+        ids = [self.request(201, "/ads", body=MANUAL)["id"] for _ in range(5)]
+        assert len(set(ids)) == 5
+        rows = json.loads(self.ads())
+        assert rows[:-5] == original
+        for row, ad_id in zip(rows[-5:], ids):
+            assert {k: v for k, v in row.items() if k != "created_at"} == dict(MANUAL, id=ad_id, user_id=OWNER)
+        events = "SELECT jsonb_agg(p ORDER BY ad_id) FROM manual_publications p"
+        stored = self.sql(events)
+        assert [(r["ad_id"], r["owner_id"]) for r in json.loads(stored)] == [(i, OWNER) for i in ids]
+        self.rejected_manual(429)
+        batch = self.request(201, key=None)
+        saved = json.loads(self.ads())
+        assert saved[:-2] == rows and [r["id"] for r in saved[-2:]] == batch["ids"]
+        assert self.sql(events) == stored
+        self.compose("restart", "ads-api")
+        self.start()
+        self.rejected_manual(429)
+        assert json.loads(self.ads()) == saved and self.sql(events) == stored
+        assert self.sql("SELECT jsonb_agg(r ORDER BY key_hash) FROM import_receipts r") == previous
+        print(f"Verified five manual posts, quota, imports and restart on {scenario} volume.")
 
     def quota_start(self):
         assert self.sql("SELECT count(*) FROM manual_publications") == "0"
@@ -300,6 +354,7 @@ test -e /tmp/release
     assert s.quota_start()
     assert s.sql("SELECT opens_at<=clock_timestamp() FROM manual_quota_start") == "t"
     print("Verified fresh manual publication schema and immediate opening.")
+    s.verify_manual("fresh")
 
 
 # Intercept just one Docker read at a time. Keep the real containers, SQL,
@@ -473,6 +528,27 @@ def check_receipt_function(s, volume, receipts):
     print("Refused quota upgrade with set-returning receipt checksum.")
 
 
+def check_paused_traffic(s, opening, reply, receipts, before, phase):
+    assert s.quota_start() == opening
+    s.rejected_manual(503)
+    assert s.request(201) == reply
+    assert s.ads() == before
+    batch = s.request(201, key=None)
+    after = s.ads()
+    rows = json.loads(after)
+    assert rows[:-2] == json.loads(before)
+    assert batch == {"ids": [row["id"] for row in rows[-2:]]}
+    assert [(r["user_id"], r["title"], r["price_cents"]) for r in rows[-2:]] == [
+        (OWNER, "large", LARGE), (OWNER, "small", 21)]
+    assert s.request(200, f"/ads/{batch['ids'][0]}")["price_cents"] == LARGE
+    listed = s.request(200, f"/ads?min_price_cents={LARGE}")["ads"]
+    assert sorted(r["id"] for r in listed) == [r["id"] for r in rows if r["price_cents"] >= LARGE]
+    assert s.sql("SELECT to_jsonb(r) FROM import_receipts r") == receipts
+    assert s.quota_start() == opening
+    print(f"Verified reads, replay and new imports during the pause {phase} restart.")
+    return after
+
+
 def upgrade_volume(s, other):
     print("Upgrade a populated PostgreSQL volume")
     s.upgrade("migrate", "absent", rejection="Expected one running")
@@ -505,6 +581,8 @@ def upgrade_volume(s, other):
     assert s.ads() == saved
     s.start()
     reply = s.verify()
+    s.rejected_manual(500)
+    print("Refused manual posting before migration 004.")
     s.compose("stop", "ads-api")
     receipts = s.sql("SELECT to_jsonb(r) FROM import_receipts r")
     upgraded = s.state()
@@ -513,14 +591,18 @@ def upgrade_volume(s, other):
     assert receipts
     check_receipt_function(s, volume, receipts)
     opening = s.install_quota(volume)
+    s.start()
+    paused = check_paused_traffic(s, opening, reply, receipts, upgraded[3], "before")
+    s.compose("stop", "ads-api")
     s.compose("restart", DB)
     s.start()
-    assert s.quota_start() == opening
+    check_paused_traffic(s, opening, reply, receipts, paused, "after")
+    assert s.volume() == volume
     print("Verified 004 and persistent manual posting pause after database restart.")
-    assert s.request(201) == reply
-    assert s.sql("SELECT to_jsonb(r) FROM import_receipts r") == receipts
-    assert s.ads() == upgraded[3] and s.volume() == volume
     print("Recreated on the original volume, applied 003 once and verified replay.")
+    # Advance only the disposable rehearsal past its 24-hour upgrade pause.
+    s.sql("UPDATE manual_quota_start SET opens_at='epoch'")
+    s.verify_manual("upgraded")
 
 
 if __name__ == "__main__":

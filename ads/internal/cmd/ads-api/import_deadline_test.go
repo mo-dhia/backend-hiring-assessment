@@ -68,6 +68,9 @@ func TestImportSharedDeadlinePostgres(t *testing.T) {
 // commitProbe withholds the successful response from this test's pgx pool.
 // Its watchdog closes the socket only if the driver fails to stop the read.
 type commitProbe struct {
+	waitForExpiry           bool
+	expired                 bool
+	session                 *pgx.Conn
 	begin, commit, deadline time.Time
 	armed                   atomic.Bool
 	attempts                int
@@ -87,6 +90,7 @@ func (p *commitProbe) TraceQueryStart(ctx context.Context, c *pgx.Conn, q pgx.Tr
 	case strings.HasPrefix(q.SQL, "begin"):
 		p.begin, _ = ctx.Deadline()
 	case q.SQL == "commit":
+		p.session = c
 		p.attempts++
 		if p.attempts == 1 {
 			p.commit, _ = ctx.Deadline()
@@ -100,9 +104,17 @@ func (p *commitProbe) TraceQueryStart(ctx context.Context, c *pgx.Conn, q pgx.Tr
 	}
 	return ctx
 }
-func (p *commitProbe) TraceQueryEnd(_ context.Context, _ *pgx.Conn, q pgx.TraceQueryEndData) {
+func (p *commitProbe) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryEndData) {
 	if p.attempts > 0 && q.Err != nil {
 		p.failed = true
+		if p.waitForExpiry {
+			// Synchronize cancellation before the use case classifies the result.
+			select {
+			case <-ctx.Done():
+				p.expired = errors.Is(ctx.Err(), context.DeadlineExceeded)
+			case <-time.After(time.Second):
+			}
+		}
 	}
 }
 
@@ -150,6 +162,21 @@ func TestImportLostCommitPostgres(t *testing.T) {
 	defer cancel()
 	p.deadline, _ = ctx.Deadline()
 	response := postBatch(ctx, h, batchOwner, "lost", batchJSON)
+	p.verify(t, ctx)
+	resultIDs(t, response, 500)
+	require.Equal(t, before, seed(), "lost acknowledgement changed pre-existing ads")
+	ids := []int64{firstGenerated, firstGenerated + 1}
+	f.checkBatch(ids)
+	f.checkReceipt("lost", ids)
+	saved := f.snapshot()
+	f.router = Config{}.router(f.pool(f.db.Config().Copy()))
+	f.replay("lost", batchJSON, ids)
+	f.submit("lost", "{}", 409)
+	require.Equal(t, saved, f.snapshot())
+}
+
+func (p *commitProbe) verify(t *testing.T, ctx context.Context) {
+	t.Helper()
 	require.NotNil(t, p.watchdog, "COMMIT was not attempted")
 	if !p.watchdog.Stop() {
 		select {
@@ -179,14 +206,49 @@ func TestImportLostCommitPostgres(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("parent deadline did not expire")
 	}
-	resultIDs(t, response, 500)
-	require.Equal(t, before, seed(), "lost acknowledgement changed pre-existing ads")
-	ids := []int64{firstGenerated, firstGenerated + 1}
-	f.checkBatch(ids)
-	f.checkReceipt("lost", ids)
-	saved := f.snapshot()
-	f.router = Config{}.router(f.pool(f.db.Config().Copy()))
-	f.replay("lost", batchJSON, ids)
-	f.submit("lost", "{}", 409)
-	require.Equal(t, saved, f.snapshot())
+}
+
+func manualLostCommit(f *importFixture) {
+	t := f.t
+	// Omit only the expected new pair from the independent before/after comparison.
+	var next int64
+	require.NoError(t, f.db.QueryRow(f.ctx, "SELECT last_value+1 FROM ads_id_seq").Scan(&next))
+	otherData := func() string {
+		var data string
+		require.NoError(t, f.db.QueryRow(f.ctx, `SELECT jsonb_build_array(
+			(SELECT jsonb_agg(a ORDER BY id) FROM ads a WHERE id<>$1),
+			(SELECT jsonb_agg(p ORDER BY ad_id) FROM manual_publications p WHERE ad_id<>$1),
+			(SELECT jsonb_agg(r ORDER BY key_hash) FROM import_receipts r),
+			(SELECT opens_at FROM manual_quota_start))::text`, next).Scan(&data))
+		return data
+	}
+	before := otherData()
+	p := &commitProbe{waitForExpiry: true, fired: make(chan struct{}), observed: make(chan readOutcome, 1)}
+	cfg := f.db.Config().Copy()
+	cfg.Tracer = p
+	cfg.BuildFrontend = func(r io.Reader, w io.Writer) *pgproto3.Frontend { return pgproto3.NewFrontend(hideCommit{r, p}, w) }
+	f.router = Config{}.router(f.pool(cfg))
+	ctx, cancel := context.WithTimeout(f.ctx, 2*time.Second)
+	defer cancel()
+	p.deadline, _ = ctx.Deadline()
+	w := postManual(ctx, f.router, f.owner)
+	p.verify(t, ctx)
+	require.True(t, p.expired, "caller must expire before failed commit classification")
+	manualResult(t, w, 500)
+	select {
+	case <-p.session.PgConn().CleanupDone():
+	case <-time.After(4 * time.Second):
+		t.Fatal("failed commit socket was not cleaned up")
+	}
+	require.True(t, p.session.IsClosed())
+	require.Eventually(t, func() bool {
+		var gone bool
+		return f.db.QueryRow(f.ctx, "SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE pid=$1)", p.session.PgConn().PID()).Scan(&gone) == nil && gone
+	}, 3*time.Second, 10*time.Millisecond, "lost commit session still active")
+	require.Equal(t, before, otherData(), "uncertain commit changed older data")
+	f.checkPublished(next, f.owner)
+	events := f.events()
+	require.Len(t, events, 5)
+	f.denied(f.alias(), 429, events[0].At.Add(24*time.Hour))
+	require.Equal(t, 1, p.attempts)
 }

@@ -79,11 +79,11 @@ func TestPriceFiltersPostgres(t *testing.T) {
 // TestPriceContractPostgres follows the same prices from both writers to
 // storage and back onto the wire. A float64 can change either amount by a cent.
 func TestPriceContractPostgres(t *testing.T) {
-	f := setupImport(t)
+	f := setupManual(t)
 	manual := func(body string, status int) []byte {
 		t.Helper()
 		req := httptest.NewRequestWithContext(f.ctx, "POST", "/ads", strings.NewReader(body))
-		req.Header.Set("Authorization", batchOwner)
+		req.Header.Set("Authorization", f.owner)
 		w := httptest.NewRecorder()
 		f.router.ServeHTTP(w, req)
 		require.Equal(t, status, w.Code, body)
@@ -116,8 +116,8 @@ func TestPriceContractPostgres(t *testing.T) {
 	require.Len(t, ids, 1)
 	require.NotEqual(t, created.ID, ids[0])
 	require.Equal(t, []persistedAd{
-		{created.ID, "contract desk", desk, "", batchOwner},
-		{ids[0], "contract lamp", lamp, "", batchOwner},
+		{created.ID, "contract desk", desk, "", f.owner},
+		{ids[0], "contract lamp", lamp, "", f.owner},
 	}, f.rows())
 	f.checkReceipt("prices", ids)
 	f.replay("prices", batch, ids)
