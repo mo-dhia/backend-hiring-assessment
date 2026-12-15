@@ -18,27 +18,30 @@ lists the request and response formats.
 ## Requirements
 
 - Docker with the Compose plugin to run the sample stack
-- Go 1.26 or later to build or test the API locally
+- Go 1.26.12 to reproduce the compiler used in CI and the API images
 
 ## Launching the stack
 
-**Use a fresh, disposable database only.** If you already have sample
-data, leave the stack in place. Wait for the guarded upgrade command
-before changing the running services or the database.
+**Already running the sample?** Follow the [database upgrade steps](ads/README.md#upgrading-an-existing-compose-database)
+before starting a new build. Existing databases need migration 003 for
+safe import retries. Taking the stack down can detach your data volume.
 
-Use a clean checkout on an isolated host. The sample trusts caller-supplied
-user IDs and publishes ports 8080 (API) and 5432 (PostgreSQL) on the host.
+For a fresh start, use a clean checkout on an isolated host. The sample
+trusts caller-supplied user IDs and uses local database credentials.
 
 ```bash
 docker compose up -d --build --wait
 ```
 
-The API listens at `http://localhost:8080`. Compose also starts PostgreSQL
-and an internal user service. A fresh database loads the schema and sample ads.
+Open `http://127.0.0.1:8080/ads` to see the sample ads. The API waits
+for PostgreSQL to accept TCP connections. Both ports bind to loopback.
+Set `ADS_PORT` or `ADS_DB_PORT` to override 8080 or 5432. The user service
+stays on the internal network.
 
-Both images include the module files and non-test Go sources under `ads/`,
-`common/` and `users/`. Local Go files in those directories can enter the
-images even if Git ignores them.
+Compose builds both APIs from the [shared Dockerfile](Dockerfile).
+The build can see module files and non-test Go sources in `ads/`,
+`common/` and `users/`, including untracked Go files. The final containers
+run as a non-root user and contain the compiled service and Alpine runtime.
 
 ## Model
 
@@ -62,16 +65,16 @@ Each `GET` route also accepts `HEAD`. The server sends the headers without the r
 
 ```bash
 # Health check
-curl -s -v http://localhost:8080/health
+curl -s -v http://127.0.0.1:8080/health
 
 # List ads (with optional filters)
-curl -s 'http://localhost:8080/ads?title=bike&min_price_cents=1000'
+curl -s 'http://127.0.0.1:8080/ads?title=bike&min_price_cents=1000'
 
 # Get a single ad
-curl -s http://localhost:8080/ads/1
+curl -s http://127.0.0.1:8080/ads/1
 
 # Create an ad (requires Authorization header)
-curl -s -X POST http://localhost:8080/ads \
+curl -s -X POST http://127.0.0.1:8080/ads \
   -H 'Authorization: 00000000-0000-0000-0000-000000000001' \
   -H 'Content-Type: application/json' \
   -d '{"title":"Mountain bike","price_cents":12000,"photo_url":"https://example.com/photos/bike.jpg"}'
