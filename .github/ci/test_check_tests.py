@@ -52,6 +52,7 @@ CONTRACTS = {
             "manual",
             "missing_migration",
             "repeated_item_fields",
+            "retry_window",
             "unkeyed",
             "unkeyed_commit_rejection",
         ),
