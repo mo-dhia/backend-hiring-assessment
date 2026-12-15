@@ -12,7 +12,7 @@ type (
 	// CreateAdFunc creates an ad owned by the calling user.
 	CreateAdFunc func(ctx context.Context, req CreateAdRequest) (domain.AdID, error)
 
-	// CreateAdRequest describes the ad to create. OwnerID is the authenticated user: a caller can never create an ad on behalf of someone else.
+	// CreateAdRequest describes the ad to create. OwnerID is the caller supplied by the middleware.
 	CreateAdRequest struct {
 		Title      string
 		PriceCents int64

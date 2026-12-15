@@ -41,7 +41,7 @@ func TestHandlerImportAds(t *testing.T) {
 			{Title: "scooter", PriceCents: 8000, PhotoURL: "https://example.com/scooter.jpg"},
 			{Title: "car", PriceCents: 200000, PhotoURL: "https://example.com/car.jpg"},
 		}}
-		resp := postJSON(t, srv.URL+"/ads/import", body, "user-1")
+		resp := postJSON(t, srv.URL+"/ads/import", body, testOwner)
 		defer resp.Body.Close()
 
 		assert.Equal(t, http.StatusCreated, resp.StatusCode)
@@ -63,13 +63,13 @@ func TestHandlerImportAds(t *testing.T) {
 			{Title: "bike", PriceCents: 5000, PhotoURL: "https://example.com/bike.jpg"},
 			{Title: "scooter", PriceCents: 8000, PhotoURL: "https://example.com/scooter.jpg"},
 		}}
-		resp := postJSON(t, srv.URL+"/ads/import", body, "user-42")
+		resp := postJSON(t, srv.URL+"/ads/import", body, testOwner)
 		defer resp.Body.Close()
 
 		require.Equal(t, http.StatusCreated, resp.StatusCode)
 		require.Len(t, received, 2)
-		assert.Equal(t, domain.UserID("user-42"), received[0].OwnerID)
-		assert.Equal(t, domain.UserID("user-42"), received[1].OwnerID)
+		assert.Equal(t, domain.UserID(testOwner), received[0].OwnerID)
+		assert.Equal(t, domain.UserID(testOwner), received[1].OwnerID)
 	})
 
 	t.Run("returns 201 with empty IDs when body has no ads", func(t *testing.T) {
@@ -79,7 +79,7 @@ func TestHandlerImportAds(t *testing.T) {
 		})
 		defer srv.Close()
 
-		resp := postJSON(t, srv.URL+"/ads/import", importAdsBody{Ads: []createAdBody{}}, "user-1")
+		resp := postJSON(t, srv.URL+"/ads/import", importAdsBody{Ads: []createAdBody{}}, testOwner)
 		defer resp.Body.Close()
 
 		assert.Equal(t, http.StatusCreated, resp.StatusCode)
@@ -111,7 +111,7 @@ func TestHandlerImportAds(t *testing.T) {
 
 		req, err := http.NewRequest(http.MethodPost, srv.URL+"/ads/import", nil)
 		require.NoError(t, err)
-		req.Header.Set("Authorization", "user-1")
+		req.Header.Set("Authorization", testOwner)
 
 		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
@@ -136,7 +136,7 @@ func TestHandlerImportAds(t *testing.T) {
 			{Title: "scooter", PriceCents: 8000, PhotoURL: "https://example.com/scooter.jpg"},
 			{Title: "car", PriceCents: 200000, PhotoURL: "https://example.com/car.jpg"},
 		}}
-		resp := postJSON(t, srv.URL+"/ads/import", body, "user-1")
+		resp := postJSON(t, srv.URL+"/ads/import", body, testOwner)
 		defer resp.Body.Close()
 
 		assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
@@ -175,17 +175,17 @@ func TestImportAdsBody(t *testing.T) {
 	}{
 		{"missing caller before decode", "", "{", 401},
 		{"blank caller before decode", " \t ", "{", 401},
-		{"malformed", "owner", "{", 400},
-		{"unknown field", "owner", `{"extra":true}`, 400},
-		{"owner override", "owner", `{"ads":[{},{"user_id":"other"}]}`, 400},
-		{"wrong type", "owner", `{"ads":[{},{"price_cents":"1"}]}`, 400},
-		{"overflow", "owner", `{"ads":[{},{"price_cents":9223372036854775808}]}`, 400},
-		{"underflow", "owner", `{"ads":[{},{"price_cents":-9223372036854775809}]}`, 400},
-		{"null body", "owner", "null", 201},
-		{"missing array", "owner", "{}", 201},
-		{"null array", "owner", `{"ads":null}`, 201},
+		{"malformed", testOwner, "{", 400},
+		{"unknown field", testOwner, `{"extra":true}`, 400},
+		{"owner override", testOwner, `{"ads":[{},{"user_id":"other"}]}`, 400},
+		{"wrong type", testOwner, `{"ads":[{},{"price_cents":"1"}]}`, 400},
+		{"overflow", testOwner, `{"ads":[{},{"price_cents":9223372036854775808}]}`, 400},
+		{"underflow", testOwner, `{"ads":[{},{"price_cents":-9223372036854775809}]}`, 400},
+		{"null body", testOwner, "null", 201},
+		{"missing array", testOwner, "{}", 201},
+		{"null array", testOwner, `{"ads":null}`, 201},
 		{"empty batch accepts nonblank owner", "invalid", `{"ads":[]}`, 201},
-		{"only first value", "owner", `{} {"ads":[{}]}`, 201},
+		{"rejects trailing value", testOwner, `{} {"ads":[{}]}`, 400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec, writes := send(tc.input, tc.owner, "application/json")
@@ -203,14 +203,14 @@ func TestImportAdsBody(t *testing.T) {
 	const batch = `{"ads":[null, {}, {"title":null,"price_cents":null,"photo_url":null},
 		{"Title":"low","price_cents":-9223372036854775808},{"title":"high","price_cents":9223372036854775807}]}`
 	for _, media := range []string{"", "text/plain"} {
-		rec, writes := send(batch, "  owner\t", media)
+		rec, writes := send(batch, "  "+testOwner+"\t", media)
 		require.Equal(t, http.StatusCreated, rec.Code)
 		require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
 		require.JSONEq(t, `{"ids":[9,8,7,6,5]}`, rec.Body.String())
 		require.Equal(t, []usecase.CreateAdRequest{
-			{OwnerID: "owner"}, {OwnerID: "owner"}, {OwnerID: "owner"},
-			{OwnerID: "owner", Title: "low", PriceCents: math.MinInt64},
-			{OwnerID: "owner", Title: "high", PriceCents: math.MaxInt64},
+			{OwnerID: testOwner}, {OwnerID: testOwner}, {OwnerID: testOwner},
+			{OwnerID: testOwner, Title: "low", PriceCents: math.MinInt64},
+			{OwnerID: testOwner, Title: "high", PriceCents: math.MaxInt64},
 		}, writes)
 	}
 }

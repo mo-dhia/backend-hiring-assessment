@@ -70,6 +70,19 @@ Both methods use one primary-key lookup for a valid ID. Invalid IDs, missing
 ads and database failures skip the seller lookup. To check that the
 API is running, use `GET /health`. It skips both lookups.
 
+## Creating an ad
+
+Send one JSON object to `POST /ads` with the owner's UUID in `Authorization`.
+Include `title`, `price_cents` and `photo_url`. An empty string or zero is
+valid. Omitting a field or sending `null` now returns `400`. See the
+[creation example](../README.md#api). Each successful request creates a
+new ad, even if you send an `Idempotency-Key`.
+
+Both POST routes now accept one JSON document up to 1 MiB, including
+whitespace. The API rejects extra JSON values and NUL characters in text
+with `400`. Uploads that stall past 10 seconds get `408`. A body over the
+limit gets `413`. Neither error writes an ad.
+
 ## Importing ads
 
 Send one JSON object to `POST /ads/import` with `Content-Type: application/json`.
@@ -98,16 +111,16 @@ error or a lost response can create duplicates.
 | Status | What to check |
 | --- | --- |
 | `401` | The owner header was missing or blank. The API checks it before decoding the body. |
-| `400` | Send a nonempty body. Check the first JSON value for syntax errors, unknown fields and wrong types. No ads were saved. |
-| `500` | Check the owner UUID and look for ads already saved from this batch. |
+| `400` | Send a nonempty body. Check the owner UUID, syntax, field names and types. No ads were saved. |
+| `500` | Look for ads already saved from this batch. |
+| `503` | The deadline expired before the first insert. Wait at least one second before trying again. |
 
-The sample trusts the header. PostgreSQL checks the UUID only when it
-inserts an ad. An invalid, nonblank ID fails on the first insert, but an
-empty batch still returns `201` with `{"ids":[]}`.
+The sample trusts the header. A nonempty batch with an invalid owner UUID
+now returns `400`. An empty batch still accepts any nonblank owner and
+returns `201` with `{"ids":[]}`.
 
-Send each field once. The decoder treats `Title` and `title` as the same
-field and ignores anything after the first JSON value. Check the array
-before submitting it.
+Send each field at most once. The decoder treats `Title` and `title` as
+the same field. Check the array before submitting it.
 
 - `{"ads":null}`, `{"ads":[]}`, `{}` and a JSON `null` body create no ads.
 - `{"ads":[null]}` and `{"ads":[{}]}` each create **one ad** with empty
