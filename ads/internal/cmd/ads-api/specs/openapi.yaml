@@ -2,7 +2,11 @@ openapi: "3.0.3"
 
 info:
   title: Ads API
-  description: Browse, create, import and delete classified ads.
+  description: |
+    Browse, create, import and delete classified ads.
+    Send GET, HEAD and DELETE without a request body. On HTTP/1 the server
+    closes the connection after replying if it leaves a body unread.
+    This includes writes rejected before the upload finishes.
   version: "1.2.2"
 
 servers:

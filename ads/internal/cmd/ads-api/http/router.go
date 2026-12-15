@@ -29,5 +29,11 @@ func NewRouter(usecases Usecases) http.Handler {
 		rw.WriteHeader(http.StatusOK)
 	})
 
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead, http.MethodDelete:
+			middleware.CloseUnreadBody(w, r)
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
