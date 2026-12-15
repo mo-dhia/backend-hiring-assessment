@@ -2,6 +2,7 @@ package dao
 
 import (
 	"context"
+	"time"
 
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/domain"
 )
@@ -25,8 +26,21 @@ type DAO interface {
 	Begin(ctx context.Context) (Tx, error)
 }
 
+// ManualQuota holds the database decision time and rounded-up delays in seconds.
+// Check PauseSeconds first. Both delays must be zero to insert an ad.
+type ManualQuota struct {
+	CheckedAt    time.Time
+	PauseSeconds int64
+	RetrySeconds int64
+}
+
 // Tx is a Store scoped to an opened transaction.
 type Tx interface {
+	// CheckManualQuota locks the owner until the transaction ends.
+	CheckManualQuota(ctx context.Context, owner domain.UserID) (ManualQuota, error)
+	// RecordManualPublication follows CreateAd. Pass the exact CheckedAt from
+	// this owner's CheckManualQuota call in the same transaction.
+	RecordManualPublication(ctx context.Context, id domain.AdID, owner domain.UserID, checkedAt time.Time) error
 	// ReserveImport claims a new key (nil result) or returns its verified original IDs.
 	ReserveImport(ctx context.Context, batch ImportBatch) ([]domain.AdID, error)
 	CompleteImport(ctx context.Context, batch ImportBatch, ids []domain.AdID) error
@@ -76,3 +90,6 @@ const (
 	ErrImportConflict sentinelError = "import key already used for different ads"
 	ErrBadReceipt     sentinelError = "invalid import receipt"
 )
+
+// ErrPublicationClock means the publication stamp predates the quota check.
+const ErrPublicationClock sentinelError = "inconsistent publication time"

@@ -68,6 +68,10 @@ CONTRACTS = {
         "TestImportSharedDeadlinePostgres": (),
         "TestImportShutdownPostgres": (),
         "TestManualDuringImportPostgres": (),
+        "TestManualShutdownPostgres": (),
+        "TestManualQuotaPostgres": (
+            "rolling", "imports", "contention", "failures", "capacity", "delayed_commit", "canceled_cleanup",
+        ),
         "TestPriceContractPostgres": (),
         "TestPriceFiltersPostgres": (),
         "TestHeadAd": (),
@@ -82,6 +86,7 @@ CONTRACTS = {
         "TestWriteCallerContext": (),
         "TestCreateBody": (),
         "TestImportUploadDeadline": (),
+        "TestManualQuotaHTTP": (),
         "TestImportLimits": (),
         "TestImportValidationCapacity": (),
         "TestImportAdsBody": (
@@ -101,11 +106,24 @@ CONTRACTS = {
         "TestDeleteAdByID": (),
         "TestTransaction": ("preserves_the_commit_lock_error",),
         "TestImportReceipt": (),
+        "TestManualQuotaStore": (),
+        "TestManualQuotaStorePostgres": ("cutover", "window", "transaction", "lock_timeout", "retention"),
     },
     API + "/usecase": {
         "TestGetAdByID": (),
         "TestDeleteAdByID": (),
         "TestImportAds": (),
+        "TestCreateAd": (
+            "begin_deadline",
+            "quota_deadline",
+            "schema",
+            "automatic_rollback",
+            "unexpected_rollback",
+            "canceled_connection",
+            "broken_connection",
+            "clock",
+            "confirmed_lock",
+        ),
         "TestImportReceiptWarning": (),
     },
     "github.mpi-internal.com/leboncoin/backend-hiring-assessment/common/httpserver": {

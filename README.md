@@ -24,7 +24,9 @@ lists the request and response formats.
 
 **Already running the sample?** Follow the [database upgrade steps](ads/README.md#upgrading-an-existing-compose-database)
 before starting a new build. Existing databases need migration 003 for
-safe import retries. Taking the stack down can detach your data volume.
+safe import retries and 004 for manual posts. The upgrade pauses manual
+creation for 24 hours. Reads, deletes and imports can resume once the
+upgrade checks pass. Taking the stack down can detach your data volume.
 
 For a fresh start, use a clean checkout on an isolated host. The sample
 trusts caller-supplied user IDs and uses local database credentials.
@@ -59,7 +61,7 @@ without losing cents or breaking existing apps.
 | `GET` | `/ads` | No | List ads and [filter by price](ads/README.md#filtering-by-price), `title`, or `user_id` |
 | `GET` | `/ads/{adID}` | No | [Read an ad and its seller's username](ads/README.md#looking-up-an-ad) |
 | `HEAD` | `/ads/{adID}` | No | [Check an ad without downloading its body](ads/README.md#checking-an-ad-with-head) |
-| `POST` | `/ads` | Yes | Create an ad |
+| `POST` | `/ads` | Yes | [Publish up to five ads per owner in a rolling 24-hour window](ads/README.md#creating-an-ad) |
 | `POST` | `/ads/import` | Yes | [Import up to 500 ads and retry with Idempotency-Key](ads/README.md#importing-ads) |
 | `DELETE` | `/ads/{adID}` | Yes | [Delete an ad you own](ads/README.md#deleting-an-ad) |
 
@@ -79,11 +81,17 @@ curl -s 'http://127.0.0.1:8080/ads?title=bike&min_price_cents=1000'
 curl -s http://127.0.0.1:8080/ads/1
 
 # Create an ad (requires Authorization header)
-curl -s -X POST http://127.0.0.1:8080/ads \
+curl -i -sS -X POST http://127.0.0.1:8080/ads \
   -H 'Authorization: 00000000-0000-0000-0000-000000000001' \
   -H 'Content-Type: application/json' \
   -d '{"title":"Mountain bike","price_cents":12000,"photo_url":"https://example.com/photos/bike.jpg"}'
 ```
+
+A successful manual post returns `201` and the new ID. Each post counts
+for 24 hours, even after deletion. Imports do not count toward this limit.
+For `429` (quota reached) or `503` (temporarily unavailable), keep the
+draft and wait at least the seconds in `Retry-After`. After a lost reply
+or `500`, check whether the ad was published before trying again.
 
 ## Authentication
 
