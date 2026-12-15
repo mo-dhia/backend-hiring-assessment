@@ -67,8 +67,8 @@ The same ad would have these representations.
 - Keep bounds inclusive. In v1 an omitted, empty or zero bound disables
   that side. Never send v2 filters to v1. It ignores unfamiliar names
   and can silently return ads outside the requested range.
-- In v2 only omission should disable a bound. Use the same decimal grammar
-  for supplied bounds. Reject empty or repeated bounds and unknown
+- In v2 only omission should disable a bound. Apply the same decimal rules
+  and range to supplied bounds. Reject empty or repeated bounds and unknown
   parameters with `400`. Preserve `title` and `user_id`. Reversed bounds
   return an empty list. To find free ads, send both `min_price=0.00` and
   `max_price=0.00`. An upper bound alone would include negative prices.
@@ -117,9 +117,16 @@ The same ad would have these representations.
    Monitor version adoption, parse errors, unexpected empty results,
    retry conflicts and latency by version without logging payloads or
    keys. Stop on any cent or filter mismatch, duplicate publication or
-   budget breach. Disable new client adoption and return capable clients
-   to v1. Keep a compatible v2 pool for installed clients and pending
-   requests. Reconcile uncertain writes before resubmission.
+   budget breach. Freeze adoption. Switch clients back to v1 only for
+   operations that preserve the exact amount, filters and retry behavior.
+   Keep a compatible v2 pool for installed clients and pending requests.
+   Reconcile uncertain writes before resubmission.
+
+   Rehearse rollback with the same −1, 0 and 1 cent listings. Repeat the
+   free-only search with both v2 bounds set to `0.00`. It must still return
+   only the zero-cent ad through v2. If v2 is unavailable, show the user
+   an explicit error and keep their filters. Never translate a supplied
+   zero bound to v1 or retry without it. Either would broaden the search.
 4. **Product and support** announce any sunset only after supported apps,
    integrations and offline queues have migrated. Require no remaining
    v1 use across an agreed observation window covering the longest client
