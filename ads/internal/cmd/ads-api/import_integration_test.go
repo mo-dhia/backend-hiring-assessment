@@ -72,10 +72,16 @@ func (f *importFixture) pool(cfg *pgx.ConnConfig) *postgres.DAO {
 	return db
 }
 
-func (f *importFixture) snapshot() string {
+func (f *importFixture) adsSnapshot() string {
 	f.t.Helper()
 	var data string
 	require.NoError(f.t, f.db.QueryRow(f.ctx, `SELECT jsonb_agg(a ORDER BY id)::text FROM ads a`).Scan(&data))
+	return data
+}
+
+func (f *importFixture) snapshot() string {
+	f.t.Helper()
+	data := f.adsSnapshot()
 	if f.migrated {
 		var receipts string
 		require.NoError(f.t, f.db.QueryRow(f.ctx, `SELECT coalesce(jsonb_agg(r ORDER BY owner_id,key_hash)::text,'[]') FROM import_receipts r`).Scan(&receipts))
@@ -177,6 +183,7 @@ func TestImportAdsPostgres(t *testing.T) {
 	t.Run("keyed", testKeyedImport)
 	t.Run("missing_migration", testMissingMigration)
 	t.Run("maintenance", testReceiptCleanup)
+	t.Run("retry_window", testRetryWindow)
 	t.Run("manual", func(t *testing.T) {
 		f := setupImport(t)
 		for _, owner := range []string{"invalid", batchOwner} {
@@ -365,6 +372,66 @@ func testKeyedImport(t *testing.T) {
 	f.router.ServeHTTP(w, r)
 	require.Equal(t, 204, w.Code)
 	f.replay("batch", batchJSON, ids)
+}
+
+func testRetryWindow(t *testing.T) {
+	f := setupImport(t)
+	const key = "shipment.1"
+	ids := f.submit(key, batchJSON, 201)
+	f.checkBatch(ids)
+	f.checkReceipt(key, ids)
+	original := f.rows()
+	allAds := f.adsSnapshot()
+	cleanup, err := os.ReadFile("dao/postgres/expire_receipts.sql")
+	require.NoError(t, err)
+
+	// Age the one receipt with its checksum intact. One minute of margin
+	// on either side exceeds the entire fixture timeout.
+	maintain := func(age time.Duration, wantDeleted int64) {
+		t.Helper()
+		var seconds int64
+		err := f.db.QueryRow(f.ctx, `UPDATE import_receipts SET
+ completed_at = stamp,
+ result_hash = import_result_v1(owner_id,key_hash,request_hash,item_count,stamp,ad_ids)
+ FROM (SELECT statement_timestamp() - make_interval(mins => $1) AS stamp) AS fixture
+ RETURNING extract(epoch FROM statement_timestamp() - completed_at)::bigint`, int(age/time.Minute)).Scan(&seconds)
+		require.NoError(t, err)
+		require.Equal(t, age, time.Duration(seconds)*time.Second)
+		f.checkReceipt(key, ids)
+		before := f.snapshot()
+		tag, err := f.db.Exec(f.ctx, string(cleanup))
+		require.NoError(t, err)
+		require.Equal(t, wantDeleted, tag.RowsAffected(), "cleanup at %s", age)
+		if wantDeleted == 0 {
+			require.Equal(t, before, f.snapshot())
+		} else {
+			f.countReceipts(0)
+			require.Equal(t, allAds, f.adsSnapshot(), "cleanup must preserve every ad")
+		}
+	}
+
+	maintain(168*time.Hour-time.Minute, 0)
+	f.router = Config{}.router(f.pool(f.db.Config().Copy()))
+	before := f.snapshot()
+	f.replay(key, batchJSON, ids)
+	f.submit(key, strings.Replace(batchJSON, "993", "992", 1), 409)
+	require.Equal(t, before, f.snapshot())
+
+	maintain(192*time.Hour-time.Minute, 0)
+	maintain(192*time.Hour+time.Minute, 1)
+
+	// Demonstrate the hazard of retrying after cleanup. Clients must
+	// reconcile expired batches instead of resending them.
+	again := f.submit(key, batchJSON, 201)
+	require.Len(t, again, len(original))
+	want := append([]persistedAd(nil), original...)
+	for i, row := range original {
+		require.NotContains(t, ids, again[i])
+		row.ID = again[i]
+		want = append(want, row)
+	}
+	require.Equal(t, want, f.rows())
+	f.checkReceipt(key, again)
 }
 
 func testReceiptCleanup(t *testing.T) {

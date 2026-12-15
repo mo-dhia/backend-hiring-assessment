@@ -65,6 +65,9 @@ without losing cents or breaking existing apps.
 
 Each `GET` route also accepts `HEAD`. The server sends the headers without the response body.
 
+If an import stops halfway or its reply is lost, see [how to resume a batch
+without duplicating ads](ads/import-retries.md).
+
 ```bash
 # Health check
 curl -s -v http://127.0.0.1:8080/health
