@@ -17,3 +17,8 @@ func ValidOwnerUUID(id UserID) bool {
 	}
 	return uuidGroups.MatchString(raw)
 }
+
+// OwnerKey groups already validated UUIDs across all supported spellings.
+func OwnerKey(id UserID) string {
+	return strings.ToLower(strings.ReplaceAll(strings.Trim(id.String(), "{}"), "-", ""))
+}

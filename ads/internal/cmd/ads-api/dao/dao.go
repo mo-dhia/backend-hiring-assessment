@@ -68,6 +68,8 @@ type CreateAdRequest struct {
 }
 
 const (
+	// ErrBusy reports a rejected write whose transaction cannot have committed.
+	ErrBusy sentinelError = "write unavailable"
 	// ErrNotFound is returned when no ad matches the requested identifiers.
 	ErrNotFound sentinelError = "ad not found"
 	// ErrUnknownOwner is returned when an ad references a user that does not exist.

@@ -8,6 +8,10 @@ Send `GET`, `HEAD` and `DELETE` without a body. If you send one, the server
 can reply without reading it and close the HTTP/1 connection. It also closes
 the connection when it rejects an upload before reading the body.
 
+List filters compare owner UUIDs regardless of case, braces or optional
+hyphens. Invalid UUIDs match no ads. The title filter uses PostgreSQL ILIKE
+with `%` and `_` wildcards. Lists return all matches.
+
 ## Filtering by price
 
 To find ads priced between €50 and €100, send both bounds in whole cents.
@@ -396,12 +400,12 @@ For uninterrupted posting, an alternative would require a verified day of
 complete manual history across all writers, including deletions. The
 sample has no such history.
 
-Each router admits up to five manual requests to storage alongside two
-import handlers. They share ten connections with reads and deletes. The
-owner lock serializes concurrent decisions. A manual lock wait is capped
-at three seconds or a shorter database limit. One owner can occupy all
-five slots and cause `503` for others. Canceled transactions can hold
-connections during rollback, so reads can still queue. The request budget
+Each process admits three manual writes (one per owner), two imports and
+two deletes. This leaves three of ten connections for reads in steady state.
+A second manual request for the same owner receives `503` while the first
+uses storage. Different replicas still serialize via PostgreSQL with a
+three-second lock timeout or a shorter database limit. Canceled transactions
+can hold connections during rollback, so reads can still queue. The request budget
 does not guarantee when commit or cleanup finishes. Verify PostgreSQL
 `idle_in_transaction_session_timeout` and TCP keepalives for lost clients.
 
@@ -439,7 +443,8 @@ this value, and public reads expose owner IDs.
 | `401` | Missing or blank caller. This check runs before path parsing. |
 | `400` | The ad ID is malformed or outside the signed 64-bit range. |
 | `404` | No match for this caller. The ad may be absent, owned by someone else, or the supplied UUID may be invalid. |
-| `500` | Unexpected storage failure. |
+| `500` | Storage error or two-second delete timeout. Check the result. |
+| `503` | Both delete slots are busy. Wait one second before retrying. |
 
 All responses have an empty body. A repeated delete returns `404` and leaves
 the ad absent. Another caller can receive the same status while the ad is still live.

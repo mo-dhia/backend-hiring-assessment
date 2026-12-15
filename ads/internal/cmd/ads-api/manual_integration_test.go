@@ -29,6 +29,7 @@ func TestManualQuotaPostgres(t *testing.T) {
 	t.Run("failures", testManualFailures)
 	t.Run("contention", testManualContention)
 	t.Run("delayed_commit", testDelayedCommit)
+	t.Run("fairness", testManualFairness)
 	t.Run("capacity", testManualCapacity)
 	t.Run("canceled_cleanup", testManualCleanup)
 }

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	adsdao "github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao"
@@ -17,16 +18,22 @@ import (
 
 func TestHandlerDeleteAd(t *testing.T) {
 	t.Run("deletes only for the authenticated caller", func(t *testing.T) {
+		caller, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
 		calls := 0
 		router := NewRouter(Usecases{DeleteAd: func(ctx context.Context, id domain.AdID, owner domain.UserID) error {
 			calls++
-			assert.Equal(t, t.Context().Done(), ctx.Done())
+			want, _ := caller.Deadline()
+			got, _ := ctx.Deadline()
+			assert.Equal(t, want, got)
+			cancel()
+			assert.ErrorIs(t, ctx.Err(), context.Canceled)
 			assert.Equal(t, domain.AdID(4294967297), id)
 			assert.Equal(t, domain.UserID("caller"), owner)
 			return nil
 		}})
 
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "/ads/4294967297?user_id=other", strings.NewReader(`{"user_id":"other"}`))
+		req := httptest.NewRequestWithContext(caller, http.MethodDelete, "/ads/4294967297?user_id=other", strings.NewReader(`{"user_id":"other"}`))
 		req.Header.Set("Authorization", " caller ")
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)

@@ -43,15 +43,15 @@ func (d *DAO) CheckManualQuota(ctx context.Context, owner domain.UserID) (dao.Ma
 		return q, errors.New("manual quota requires a transaction and a valid owner")
 	}
 	if _, err := d.tx.ExecContext(ctx, manualLockTimeout); err != nil {
-		return q, fmt.Errorf("set manual lock timeout: %w", err)
+		return q, fmt.Errorf("set manual lock timeout: %w", writeError(ctx, err))
 	}
 	if _, err := d.tx.ExecContext(ctx, manualLock, string(owner)); err != nil {
-		return q, fmt.Errorf("lock publication owner: %w", err)
+		return q, fmt.Errorf("lock publication owner: %w", writeError(ctx, err))
 	}
 	err := d.tx.QueryRowContext(ctx, manualQuota, string(owner), domain.ManualWindowHours, domain.ManualPublicationLimit-1).
 		Scan(&q.CheckedAt, &q.PauseSeconds, &q.RetrySeconds)
 	if err != nil {
-		return dao.ManualQuota{}, fmt.Errorf("check manual quota: %w", err)
+		return dao.ManualQuota{}, fmt.Errorf("check manual quota: %w", writeError(ctx, err))
 	}
 	return q, nil
 }
@@ -73,11 +73,11 @@ func (d *DAO) RecordManualPublication(ctx context.Context, id domain.AdID, owner
 	}
 	result, err := d.tx.ExecContext(ctx, recordPublication, int64(id), string(owner), checkedAt)
 	if err != nil {
-		return fmt.Errorf("record manual publication: %w", err)
+		return fmt.Errorf("record manual publication: %w", writeError(ctx, err))
 	}
 	n, err := result.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("count manual publications: %w", err)
+		return fmt.Errorf("count manual publications: %w", writeError(ctx, err))
 	}
 	if n != 1 {
 		return dao.ErrPublicationClock
