@@ -111,6 +111,8 @@ none of that batch is published. Separate requests commit independently.
 
 ### Retrying a batch
 
+For interrupted files and older clients, see [how to recover an import](import-retries.md).
+
 Choose a fresh `Idempotency-Key` for each batch and save it with the
 request. Use one header with 1 to 128 ASCII letters, digits, dots,
 underscores or hyphens. On a fresh installation, run this twice with

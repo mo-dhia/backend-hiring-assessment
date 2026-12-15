@@ -33,6 +33,7 @@ REQUIRED = {
         "TestImportAdsPostgres/manual",
         "TestImportAdsPostgres/missing_migration",
         "TestImportAdsPostgres/repeated_item_fields",
+        "TestImportAdsPostgres/retry_window",
         "TestImportAdsPostgres/unkeyed",
         "TestImportAdsPostgres/unkeyed_commit_rejection",
         "TestImportInsertLockPostgres",
