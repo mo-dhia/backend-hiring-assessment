@@ -63,11 +63,14 @@ func TestEarlyWriteRejection(t *testing.T) {
 			incompleteRequest(t, s.URL, target, "Content-Length: 1048577\r\nAuthorization: "+testOwner+expect, "", 413)
 		}
 	}
+	// With space available, reject the key before inspecting the body size.
+	incompleteRequest(t, s.URL, "POST /ads/import", "Content-Length: 1048577\r\nExpect: 100-continue\r\nAuthorization: "+testOwner+"\r\nIdempotency-Key: a/b", "", 400)
 	for _, tc := range []struct{ header, part string }{
 		{"Content-Length: 42", "{"},
 		{"Transfer-Encoding: chunked", "2a\r\n{"},
 		{"Content-Length: 42\r\nExpect: 100-continue", ""},
 	} {
+		incompleteRequest(t, s.URL, "POST /ads/import", tc.header+"\r\nAuthorization: "+testOwner+"\r\nIdempotency-Key: a/b", tc.part, 400)
 		for _, target := range []string{"POST /ads", "POST /ads/import", "DELETE /ads/1"} {
 			for _, auth := range []string{"", "\r\nAuthorization:  \t"} {
 				incompleteRequest(t, s.URL, target, tc.header+auth, tc.part, 401)

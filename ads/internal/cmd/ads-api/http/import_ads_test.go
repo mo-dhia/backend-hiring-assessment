@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/domain"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/usecase"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/common/middleware"
@@ -161,17 +162,22 @@ func TestImportAdsBody(t *testing.T) {
 func TestImportLimits(t *testing.T) {
 	const one = `{"ads":[{}]}`
 	var calls int
+	var received string
 	var fail error
 	h := newImportHandler(func(ctx context.Context, r usecase.ImportAdsRequest) ([]domain.AdID, error) {
 		calls++
+		received = r.Key
 		if fail != nil {
 			return nil, fail
 		}
 		return make([]domain.AdID, len(r.Ads)), nil
 	})
-	send := func(body string, want int) {
+	send := func(body string, want int, keys ...string) {
 		t.Helper()
 		r := importRequest(body)
+		for _, key := range keys {
+			r.Header.Add("Idempotency-Key", key)
+		}
 		r.ContentLength = -1
 		r.TransferEncoding = []string{"chunked"}
 		w := httptest.NewRecorder()
@@ -205,6 +211,17 @@ func TestImportLimits(t *testing.T) {
 	send(one+strings.Repeat(" ", 1<<20-len(one)), 201)
 	send(one+strings.Repeat(" ", 1<<20-len(one)+1), 413)
 	send(`{"ads":[],"Ads":[{}]}`, 400)
+	for _, keys := range [][]string{{""}, {"a", "a"}, {"a,b"}, {"x y"}, {"a/b"}, {"å"}, {strings.Repeat("x", 129)}} {
+		send(one, 400, keys...)
+	}
+	for _, key := range []string{"A", "x.9_-", strings.Repeat("z", 128)} {
+		send("{}", 201, key)
+		require.Equal(t, key, received)
+	}
+	fail = dao.ErrImportConflict
+	send(one, 409, "k")
+	fail = dao.ErrBadReceipt
+	send(one, 500, "k")
 	fail = usecase.ErrImportBusy
 	send(one, 503)
 	fail = context.DeadlineExceeded

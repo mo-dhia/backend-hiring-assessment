@@ -7,7 +7,7 @@ info:
     Send GET, HEAD and DELETE without a request body. On HTTP/1 the server
     closes the connection after replying if it leaves a body unread.
     This includes writes rejected before the upload finishes.
-  version: "1.4.0"
+  version: "1.5.0"
 
 servers:
   - url: http://localhost:8080
@@ -126,7 +126,24 @@ paths:
         for imports per API process. An overloaded server can reject the request
         before reading it. All errors have empty bodies.
         A lost reply or commit error can leave a completed batch in storage.
-        Reconcile before resubmitting. Repeated imports create new ads.
+        Without a key, reconcile before resubmitting to avoid duplicates.
+        The API checks the caller header, capacity, key and declared size
+        in that order. It validates the whole batch before writing.
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: false
+          description: |
+            Use one fresh key per batch. For seven days after success, retry
+            with the same owner UUID, key and ordered ad values to get the
+            original IDs. Replay does not restore deleted ads. Even an empty
+            batch reserves a key. Never reuse a key for another batch.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            pattern: '^[A-Za-z0-9_.-]+$'
+          example: catalog-42.batch-1
       requestBody:
         required: true
         content:
@@ -144,8 +161,8 @@ paths:
       responses:
         "201":
           description: |
-            Generated IDs in request order. An empty batch returns an empty
-            array even if the nonblank owner header isn't a valid UUID.
+            IDs in request order, including on replay. Empty batches return
+            an empty array. Only unkeyed empty batches accept any nonblank owner.
           content:
             application/json:
               schema:
@@ -155,12 +172,15 @@ paths:
         "400":
           description: |
             Invalid or trailing input, unknown fields, embedded NUL, an
-            invalid value, or an invalid owner UUID on a nonempty batch.
+            invalid value, a repeated or invalid key, or an invalid owner
+            UUID on a keyed or nonempty batch.
             No ads were saved. The response has no body.
         "401":
           description: The Authorization header is missing or blank. The response has no body.
         "408":
           description: The upload did not finish in time.
+        "409":
+          description: The owner already used this key with different ad values or order.
         "413":
           description: The request exceeds 1 MiB or 500 ads.
         "500":

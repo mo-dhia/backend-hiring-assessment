@@ -22,6 +22,10 @@ lists the request and response formats.
 
 ## Launching the stack
 
+**Use a fresh, disposable database only.** If you already have sample
+data, leave the stack in place. Wait for the guarded upgrade command
+before changing the running services or the database.
+
 Use a clean checkout on an isolated host. The sample trusts caller-supplied
 user IDs and publishes ports 8080 (API) and 5432 (PostgreSQL) on the host.
 
@@ -51,7 +55,7 @@ single ad. Listing ads skips that lookup.
 | `GET` | `/ads/{adID}` | No | [Read an ad and its seller's username](ads/README.md#looking-up-an-ad) |
 | `HEAD` | `/ads/{adID}` | No | [Check an ad without downloading its body](ads/README.md#checking-an-ad-with-head) |
 | `POST` | `/ads` | Yes | Create an ad |
-| `POST` | `/ads/import` | Yes | [Import ads and handle a failed batch](ads/README.md#importing-ads) |
+| `POST` | `/ads/import` | Yes | [Import up to 500 ads and retry with Idempotency-Key](ads/README.md#importing-ads) |
 | `DELETE` | `/ads/{adID}` | Yes | [Delete an ad you own](ads/README.md#deleting-an-ad) |
 
 Each `GET` route also accepts `HEAD`. The server sends the headers without the response body.

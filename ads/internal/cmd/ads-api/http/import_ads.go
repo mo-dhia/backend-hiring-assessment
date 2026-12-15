@@ -7,14 +7,18 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 
+	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/domain"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/usecase"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/common/middleware"
 )
 
 const maxImportAds = 500
+
+var importKey = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
 
 type importAdsResponse struct {
 	IDs []domain.AdID `json:"ids"`
@@ -68,6 +72,15 @@ func (h *importHandler) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	var key string
+	if values := r.Header.Values("Idempotency-Key"); len(values) > 0 {
+		if len(values) != 1 || !importKey.MatchString(values[0]) {
+			middleware.CloseUnreadBody(w, r)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		key = values[0]
+	}
 	data, ok := readUpload(w, r.WithContext(ctx))
 	if !ok {
 		return
@@ -78,7 +91,7 @@ func (h *importHandler) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	owner := middleware.UserIDFromRequest(r)
-	if len(items) == 0 {
+	if len(items) == 0 && key == "" {
 		writeIDs(w, []domain.AdID{})
 		return
 	}
@@ -95,8 +108,10 @@ func (h *importHandler) serve(w http.ResponseWriter, r *http.Request) {
 	<-h.uploads
 	uploading = false
 
-	ids, err := h.persist(ctx, usecase.ImportAdsRequest{OwnerID: owner, Ads: items})
+	ids, err := h.persist(ctx, usecase.ImportAdsRequest{Key: key, OwnerID: owner, Ads: items})
 	switch {
+	case errors.Is(err, dao.ErrImportConflict):
+		w.WriteHeader(http.StatusConflict)
 	case errors.Is(err, usecase.ErrImportBusy):
 		busy(w)
 	case err != nil:

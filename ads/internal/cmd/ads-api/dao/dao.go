@@ -27,6 +27,9 @@ type DAO interface {
 
 // Tx is a Store scoped to an opened transaction.
 type Tx interface {
+	// ReserveImport claims a new key (nil result) or returns its verified original IDs.
+	ReserveImport(ctx context.Context, batch ImportBatch) ([]domain.AdID, error)
+	CompleteImport(ctx context.Context, batch ImportBatch, ids []domain.AdID) error
 	Store
 	// Commit applies every change made through the transaction.
 	Commit() error
@@ -61,3 +64,15 @@ type sentinelError string
 
 // Error implements the error interface.
 func (e sentinelError) Error() string { return string(e) }
+
+// ImportBatch identifies the logical request independently of its JSON spelling.
+type ImportBatch struct {
+	Owner                domain.UserID
+	KeyHash, RequestHash [32]byte
+	Count                int
+}
+
+const (
+	ErrImportConflict sentinelError = "import key already used for different ads"
+	ErrBadReceipt     sentinelError = "invalid import receipt"
+)
