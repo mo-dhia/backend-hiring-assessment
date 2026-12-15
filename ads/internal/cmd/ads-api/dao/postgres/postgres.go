@@ -115,8 +115,8 @@ func (d *DAO) SearchAds(ctx context.Context, req adsdao.SearchAdsRequest) ([]dom
 		SELECT ` + adColumns + `
 		FROM ads
 		WHERE ($1 = '' OR user_id::text = $1)
-		  AND ($2 = 0 OR price_cents >= $2)
-		  AND ($3 = 0 OR price_cents <= $3)
+		  AND ($2::bigint = 0 OR price_cents >= $2)
+		  AND ($3::bigint = 0 OR price_cents <= $3)
 		  AND ($4 = '' OR title ILIKE '%' || $4 || '%')`
 
 	rows, err := d.runner().QueryContext(ctx, query,

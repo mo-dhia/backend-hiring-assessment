@@ -47,7 +47,7 @@ single ad. Listing ads skips that lookup.
 | Method | Path | Owner ID required | What it does |
 | --- | --- | --- | --- |
 | `GET` | `/health` | No | Check that the API responds |
-| `GET` | `/ads` | No | Filter ads by `title`, `user_id`, `min_price_cents` or `max_price_cents` |
+| `GET` | `/ads` | No | List ads and [filter by price](ads/README.md#filtering-by-price), `title`, or `user_id` |
 | `GET` | `/ads/{adID}` | No | [Read an ad and its seller's username](ads/README.md#looking-up-an-ad) |
 | `HEAD` | `/ads/{adID}` | No | [Check an ad without downloading its body](ads/README.md#checking-an-ad-with-head) |
 | `POST` | `/ads` | Yes | Create an ad |
