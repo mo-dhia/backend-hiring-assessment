@@ -46,6 +46,7 @@ REQUIRED = {
         "TestImportSharedDeadlinePostgres",
         "TestImportShutdownPostgres",
         "TestManualDuringImportPostgres",
+        "TestPriceContractPostgres",
         "TestPriceFiltersPostgres",
         "TestHeadAd",
         "TestAdUsername",
