@@ -18,6 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -306,7 +307,8 @@ func TestImportInsertLockPostgres(t *testing.T) {
 		cfg := f.db.Config().Copy()
 		cfg.Tracer = trace
 		cfg.RuntimeParams["lock_timeout"] = "750ms"
-		h := Config{}.router(f.pool(cfg))
+		h, events := f.loggingRouter(cfg)
+		defer func() { assert.Empty(t, events) }()
 		before := f.snapshot()
 		blocker := f.hold("LOCK TABLE ads IN SHARE MODE")
 		run := f.start(h, "", batchJSON, 8*time.Second)
@@ -330,7 +332,8 @@ func receiptLock(t *testing.T, finalize bool) {
 	cfg := f.db.Config().Copy()
 	cfg.RuntimeParams["lock_timeout"] = "1s"
 	cfg.Tracer = trace
-	h := Config{}.router(f.pool(cfg))
+	h, events := f.loggingRouter(cfg)
+	defer func() { assert.Empty(t, events) }()
 	ready := make(chan uint32, 1)
 	release := make(chan struct{})
 	blocker := f.hold("SET LOCAL lock_timeout='2s'")
