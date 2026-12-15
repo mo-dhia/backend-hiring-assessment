@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -162,4 +163,16 @@ func TestMock_Rollback(t *testing.T) {
 
 		assert.ErrorIs(t, m.Rollback(), boom)
 	})
+}
+
+func TestMock_ManualQuota(t *testing.T) {
+	m := mock.New(t)
+	owner := domain.UserID("seller")
+	want := adsdao.ManualQuota{CheckedAt: time.Now()}
+	m.On("CheckManualQuota", ctx, owner).Return(want, nil)
+	m.On("RecordManualPublication", ctx, domain.AdID(7), owner, want.CheckedAt).Return(adsdao.ErrPublicationClock)
+	got, err := m.CheckManualQuota(ctx, owner)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.ErrorIs(t, m.RecordManualPublication(ctx, 7, owner, got.CheckedAt), adsdao.ErrPublicationClock)
 }

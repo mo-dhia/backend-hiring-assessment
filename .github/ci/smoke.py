@@ -16,6 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SQL = Path("ads/internal/cmd/ads-api/dao/postgres/migrations")
 MIGRATION = "003_import_receipts.sql"
+QUOTA = "004_manual_publications.sql"
 DB = "ads-database"
 OWNER = "00000000-0000-0000-0000-000000000002"
 LARGE = 9007199254740993
@@ -149,6 +150,38 @@ class Stack:
         print("Verified healthy services, seller, large price, atomicity, replay and conflict.")
         return reply
 
+    def quota_start(self):
+        assert self.sql("SELECT count(*) FROM manual_publications") == "0"
+        indexes = self.sql("""
+            SELECT pg_get_indexdef(indexrelid) FROM pg_index
+            WHERE indrelid='public.manual_publications'::regclass
+              AND indisvalid AND indisready AND indislive
+        """).splitlines()
+        table = "ON public.manual_publications USING btree"
+        assert set(indexes) == {
+            f"CREATE UNIQUE INDEX manual_publications_pkey {table} (ad_id)",
+            f"CREATE INDEX manual_publications_owner {table} (owner_id, published_at DESC)",
+            f"CREATE INDEX manual_publications_expiry {table} (published_at, ad_id)",
+        }, indexes
+        return self.sql("SELECT opens_at FROM manual_quota_start WHERE singleton")
+
+    def install_quota(self, volume):
+        before = self.state()
+        receipts = self.sql("SELECT to_jsonb(r) FROM import_receipts r")
+        bound = "SELECT extract(epoch FROM clock_timestamp() + interval '24 hours')"
+        earliest = self.sql(bound)
+        self.upgrade("quota", volume)
+        latest = self.sql(bound)
+        assert self.sql(f"SELECT extract(epoch FROM opens_at) BETWEEN {earliest} AND {latest} "
+                        "FROM manual_quota_start WHERE singleton") == "t", "missing upgrade pause"
+        opening = self.quota_start()
+        assert self.state()[:4] == before[:4]
+        assert self.sql("SELECT to_jsonb(r) FROM import_receipts r") == receipts
+        upgraded = self.state()
+        self.upgrade("quota", volume, rejection='relation "manual_publications" already exists')
+        assert self.state() == upgraded and self.quota_start() == opening
+        return opening
+
     def image_tags(self):
         tags = docker("image", "ls", "--format", "{{.Repository}}:{{.Tag}}").splitlines()
         expected = {f"{self.name}-{svc}:latest" for svc in ("ads-api", "users-api")}
@@ -200,6 +233,7 @@ def stack(build, fresh=False):
         shutil.copy(ROOT / "ads/upgrade.py", root / "ads")
         if not fresh:
             (root / SQL / MIGRATION).unlink()
+            (root / SQL / QUOTA).unlink()
         try:
             for svc in ("ads-api", "users-api"):
                 docker("tag", f"{build}-{svc}", f"{s.name}-{svc}")
@@ -263,6 +297,9 @@ test -e /tmp/release
     assert status == 0
     assert s.sql("SELECT count(*) FROM ads") == "100"
     s.verify()
+    assert s.quota_start()
+    assert s.sql("SELECT opens_at<=clock_timestamp() FROM manual_quota_start") == "t"
+    print("Verified fresh manual publication schema and immediate opening.")
 
 
 # Intercept just one Docker read at a time. Keep the real containers, SQL,
@@ -348,6 +385,94 @@ def refusals(s, other, volume):
     assert other.upgrade("capture") == volume2
 
 
+def check_invalid_index(s, volume):
+    # Interrupt a concurrent rebuild after PostgreSQL registers the index.
+    # Its name and definition survive even though queries cannot use it.
+    definition = "SELECT pg_get_indexdef('import_receipts_completed'::regclass)"
+    valid = "SELECT indisvalid FROM pg_index WHERE indexrelid='import_receipts_completed'::regclass"
+    original = s.sql(definition)
+    s.sql("DROP INDEX import_receipts_completed")
+    psql = ["docker", "exec", "-i", s.info()["Id"], "psql", "-XAtqv", "ON_ERROR_STOP=1",
+            "-U", "ads", "-d", "ads"]
+    with subprocess.Popen(psql, stdin=subprocess.PIPE, text=True) as blocker:
+        try:
+            blocker.stdin.write("BEGIN; LOCK TABLE import_receipts IN ROW EXCLUSIVE MODE;\n")
+            blocker.stdin.flush()
+            wait(lambda: s.sql("SELECT EXISTS (SELECT FROM pg_locks WHERE granted AND "
+                               "relation='import_receipts'::regclass AND mode='RowExclusiveLock')") == "t",
+                 "receipt writer did not acquire its lock")
+            build = original.replace("CREATE INDEX", "CREATE INDEX CONCURRENTLY")
+            result = subprocess.run(psql + ["-c", "SET lock_timeout='300ms'", "-c", build],
+                                    text=True, capture_output=True, timeout=15)
+            assert result.returncode and "lock timeout" in result.stderr, result
+        finally:
+            try:
+                blocker.communicate("ROLLBACK;\n", timeout=10)
+            except subprocess.TimeoutExpired:
+                blocker.kill()
+                raise
+    assert blocker.returncode == 0
+    assert s.sql(definition) == original and s.sql(valid) == "f"
+    before = s.state()
+    s.upgrade("quota", volume, rejection="missing or incompatible migration 003")
+    assert s.state() == before and s.sql(valid) == "f"
+    s.sql("REINDEX INDEX import_receipts_completed")
+    assert s.sql(definition) == original and s.sql(valid) == "t"
+    print("Refused quota upgrade with invalid receipt index.")
+
+
+def check_stock_upgrade(s, wrong_volume):
+    # The seed alone would open immediately under a direct installation.
+    # Only the upgrade helper can impose the pause in this control.
+    volume = s.volume()
+    before = s.state()
+    s.upgrade("quota", wrong_volume, rejection="Data volume mismatch")
+    s.upgrade("quota", volume, rejection="missing or incompatible migration 003")
+    assert s.state() == before
+    s.upgrade("migrate", volume)
+    s.sql("ALTER INDEX import_receipts_completed RENAME TO incomplete")
+    incomplete = s.state()
+    s.upgrade("quota", volume, rejection="missing or incompatible migration 003")
+    assert s.state() == incomplete
+    s.sql("ALTER INDEX incomplete RENAME TO import_receipts_completed")
+    check_invalid_index(s, volume)
+    # Corrupt only this disposable copy. No part of 004 may survive.
+    script = s.root / SQL / QUOTA
+    original = script.read_text()
+    before = s.state()
+    script.write_text(original + "\nDELETE FROM manual_quota_start;\n")
+    s.upgrade("quota", volume, rejection="manual publication pause was not installed")
+    assert s.state() == before
+    script.write_text(original)
+    assert s.sql("SELECT last_value,is_called FROM ads_id_seq") == "100|t"
+    assert s.sql("SELECT count(*) FROM import_receipts") == "0"
+    s.install_quota(volume)
+    print("Verified upgrade pause on seed data and rollback of incomplete 004.")
+
+
+def check_receipt_function(s, volume, receipts):
+    # SETOF bytea has the same prorettype as bytea but cannot be used in UPDATE.
+    args = "(uuid,bytea,bytea,integer,timestamptz,jsonb)"
+    signature = "import_result_v1" + args
+    definition = f"SELECT pg_get_functiondef('{signature}'::regprocedure)"
+    original = s.sql(definition)
+    s.sql(f"""ALTER FUNCTION {signature} RENAME TO parked_checksum;
+              CREATE FUNCTION {signature} RETURNS SETOF bytea
+              LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT $2 $$""")
+    broken = s.sql(definition)
+    assert "RETURNS SETOF bytea" in broken
+    before = s.state()
+    s.upgrade("quota", volume, rejection="missing or incompatible migration 003")
+    assert s.state() == before and s.sql(definition) == broken
+    assert s.sql("SELECT to_jsonb(r) FROM import_receipts r") == receipts
+    assert s.sql("SELECT to_regclass('manual_publications') IS NULL "
+                 "AND to_regclass('manual_quota_start') IS NULL") == "t"
+    s.sql(f"""DROP FUNCTION {signature};
+              ALTER FUNCTION parked_checksum{args} RENAME TO import_result_v1""")
+    assert s.sql(definition) == original
+    print("Refused quota upgrade with set-returning receipt checksum.")
+
+
 def upgrade_volume(s, other):
     print("Upgrade a populated PostgreSQL volume")
     s.upgrade("migrate", "absent", rejection="Expected one running")
@@ -355,12 +480,14 @@ def upgrade_volume(s, other):
         current.start(DB)
         assert current.sql("SELECT count(*) FROM ads") == "100"
         shutil.copy(ROOT / SQL / MIGRATION, current.root / SQL)
+        shutil.copy(ROOT / SQL / QUOTA, current.root / SQL)
     s.sql(f"INSERT INTO ads(title,price_cents,photo_url,user_id) VALUES('marker',1,'','{OWNER}')")
     original = s.state()
     volume = s.upgrade("capture")
     assert original[1] == volume
     assert len(json.loads(original[3])) == 101
     refusals(s, other, volume)
+    check_stock_upgrade(other, volume)
     s.upgrade("recreate", volume)
     replaced = s.state()
     assert replaced[0] != original[0] and replaced[1] == volume and replaced[3:] == original[3:]
@@ -383,7 +510,13 @@ def upgrade_volume(s, other):
     upgraded = s.state()
     s.upgrade("migrate", volume, rejection='relation "import_receipts" already exists')
     assert s.state() == upgraded
+    assert receipts
+    check_receipt_function(s, volume, receipts)
+    opening = s.install_quota(volume)
+    s.compose("restart", DB)
     s.start()
+    assert s.quota_start() == opening
+    print("Verified 004 and persistent manual posting pause after database restart.")
     assert s.request(201) == reply
     assert s.sql("SELECT to_jsonb(r) FROM import_receipts r") == receipts
     assert s.ads() == upgraded[3] and s.volume() == volume

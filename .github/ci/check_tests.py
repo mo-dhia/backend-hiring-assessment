@@ -80,6 +80,13 @@ REQUIRED = {
         "TestTransaction",
         "TestTransaction/preserves_the_commit_lock_error",
         "TestImportReceipt",
+        "TestManualQuotaStore",
+        "TestManualQuotaStorePostgres",
+        "TestManualQuotaStorePostgres/cutover",
+        "TestManualQuotaStorePostgres/window",
+        "TestManualQuotaStorePostgres/transaction",
+        "TestManualQuotaStorePostgres/lock_timeout",
+        "TestManualQuotaStorePostgres/retention",
     },
     API + "/usecase": {
         "TestGetAdByID",
