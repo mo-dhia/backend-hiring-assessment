@@ -21,12 +21,15 @@ type Store interface {
 // DAO stores and retrieves ads.
 type DAO interface {
 	Store
-	// Begin opens a transaction. Every call made on the returned Tx is part of it, and the caller must end it with Commit or Rollback.
+	// Begin opens a READ COMMITTED transaction. Every call made on the returned Tx is part of it, and the caller must end it with Commit or Rollback.
 	Begin(ctx context.Context) (Tx, error)
 }
 
 // Tx is a Store scoped to an opened transaction.
 type Tx interface {
+	// ReserveImport claims a new key (nil result) or returns its verified original IDs.
+	ReserveImport(ctx context.Context, batch ImportBatch) ([]domain.AdID, error)
+	CompleteImport(ctx context.Context, batch ImportBatch, ids []domain.AdID) error
 	Store
 	// Commit applies every change made through the transaction.
 	Commit() error
@@ -34,7 +37,7 @@ type Tx interface {
 	Rollback() error
 }
 
-// SearchAdsRequest describes an ad search. Nil pointers and empty strings mean "no filter on this field".
+// SearchAdsRequest describes an ad search. Zero bounds and empty strings mean "no filter on this field".
 type SearchAdsRequest struct {
 	OwnerID       domain.UserID
 	MinPriceCents int64
@@ -61,3 +64,15 @@ type sentinelError string
 
 // Error implements the error interface.
 func (e sentinelError) Error() string { return string(e) }
+
+// ImportBatch identifies the logical request independently of its JSON spelling.
+type ImportBatch struct {
+	Owner                domain.UserID
+	KeyHash, RequestHash [32]byte
+	Count                int
+}
+
+const (
+	ErrImportConflict sentinelError = "import key already used for different ads"
+	ErrBadReceipt     sentinelError = "invalid import receipt"
+)

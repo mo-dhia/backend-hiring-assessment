@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/common/model"
 )
@@ -24,6 +25,7 @@ func RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		userID := UserIDFromHeader(r)
 		if userID == "" {
+			CloseUnreadBody(rw, r)
 			rw.WriteHeader(http.StatusUnauthorized)
 
 			return
@@ -38,4 +40,14 @@ func UserIDFromRequest(r *http.Request) model.UserID {
 	userID, _ := r.Context().Value(contextKeyUserID).(model.UserID)
 
 	return userID
+}
+
+// CloseUnreadBody lets a handler answer without waiting for net/http to
+// drain a stalled upload. HTTP/2 can end the stream independently.
+func CloseUnreadBody(w http.ResponseWriter, r *http.Request) {
+	if r.ProtoMajor != 1 || r.ContentLength == 0 && len(r.TransferEncoding) == 0 {
+		return
+	}
+	w.Header().Set("Connection", "close")
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now())
 }

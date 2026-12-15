@@ -2,8 +2,12 @@ openapi: "3.0.3"
 
 info:
   title: Ads API
-  description: Browse, create, import and delete classified ads.
-  version: "1.2.1"
+  description: |
+    Browse, create, import and delete classified ads.
+    Send GET, HEAD and DELETE without a request body. On HTTP/1 the server
+    closes the connection after replying if it leaves a body unread.
+    This includes writes rejected before the upload finishes.
+  version: "1.5.0"
 
 servers:
   - url: http://localhost:8080
@@ -39,20 +43,18 @@ paths:
           example: "00000000-0000-0000-0000-000000000001"
         - name: min_price_cents
           in: query
-          description: Inclusive lower bound on the price (in cents). 0 means no lower bound.
+          description: Inclusive lower bound in signed 64-bit cents. Omit, leave empty or use 0 for no lower bound.
           schema:
             type: integer
             format: int64
-            minimum: 0
-          example: 5000
+            example: 5000
         - name: max_price_cents
           in: query
-          description: Inclusive upper bound on the price (in cents). 0 means no upper bound.
+          description: Inclusive upper bound in signed 64-bit cents. Omit, leave empty or use 0 for no upper bound.
           schema:
             type: integer
             format: int64
-            minimum: 0
-          example: 50000
+            example: 50000
       responses:
         "200":
           description: List of matching ads (may be empty).
@@ -61,11 +63,18 @@ paths:
               schema:
                 $ref: "#/components/schemas/ListAdsResponse"
         "400":
-          description: Invalid query parameter (e.g. non-numeric price).
+          description: A price bound is outside the signed 64-bit range or is not a decimal integer.
+        "500":
+          description: The database search failed.
 
     post:
       summary: Create an ad
       operationId: createAd
+      description: |
+        Supply the owner's UUID in Authorization. Send one JSON object, up to
+        1 MiB including whitespace, within 10 seconds. All three fields are
+        required. Empty strings and zero are valid. Null and embedded NUL
+        characters are invalid. Idempotency-Key has no effect on this route.
       tags: [ads]
       security:
         - userID: []
@@ -83,9 +92,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/CreateAdResponse"
         "400":
-          description: Malformed or unknown request body field.
+          description: Invalid UUID, malformed input, missing or unknown field, or invalid value.
         "401":
-          description: Missing Authorization header.
+          description: Missing or blank Authorization header.
+        "408":
+          description: The upload did not finish in time.
+        "413":
+          description: The request body exceeds 1 MiB.
         "500":
           description: Unexpected server error.
 
@@ -102,13 +115,35 @@ paths:
         that value for every ad without checking the caller's identity.
 
         Send one JSON object with Content-Type application/json. The handler
-        decodes the first JSON value regardless of the request Content-Type
-        and ignores trailing input. Use each field once, as spelled below.
+        accepts JSON regardless of Content-Type. Send at most 1 MiB including
+        whitespace within 10 seconds. Trailing input other than whitespace
+        is invalid. Use each field once, as spelled below.
         The decoder also matches names without regard to case.
 
-        The API saves ads one at a time. If a write fails, earlier ads stay
-        published. Check which ads exist before retrying a failed batch or
-        a request whose response was lost. Replays can create duplicates.
+        Send one ads array of at most 500 items. The API saves the whole batch
+        in one transaction. Upload and storage share a 10-second deadline.
+        At most eight uploads and two database operations can run concurrently
+        for imports per API process. An overloaded server can reject the request
+        before reading it. All errors have empty bodies.
+        A lost reply or commit error can leave a completed batch in storage.
+        Without a key, reconcile before resubmitting to avoid duplicates.
+        The API checks the caller header, capacity, key and declared size
+        in that order. It validates the whole batch before writing.
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: false
+          description: |
+            Use one fresh key per batch. For seven days after success, retry
+            with the same owner UUID, key and ordered ad values to get the
+            original IDs. Replay does not restore deleted ads. Even an empty
+            batch reserves a key. Never reuse a key for another batch.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            pattern: '^[A-Za-z0-9_.-]+$'
+          example: catalog-42.batch-1
       requestBody:
         required: true
         content:
@@ -126,8 +161,8 @@ paths:
       responses:
         "201":
           description: |
-            Generated IDs in request order. An empty batch returns an empty
-            array even if the nonblank owner header isn't a valid UUID.
+            IDs in request order, including on replay. Empty batches return
+            an empty array. Only unkeyed empty batches accept any nonblank owner.
           content:
             application/json:
               schema:
@@ -136,16 +171,28 @@ paths:
                 ids: [1, 2]
         "400":
           description: |
-            The body is empty or the first value contains invalid JSON, an
-            unknown field such as user_id, or a value of the wrong type.
+            Invalid or trailing input, unknown fields, embedded NUL, an
+            invalid value, a repeated or invalid key, or an invalid owner
+            UUID on a keyed or nonempty batch.
             No ads were saved. The response has no body.
         "401":
           description: The Authorization header is missing or blank. The response has no body.
+        "408":
+          description: The upload did not finish in time.
+        "409":
+          description: The owner already used this key with different ad values or order.
+        "413":
+          description: The request exceeds 1 MiB or 500 ads.
         "500":
-          description: |
-            Import stopped at the first failed insert. The response has no
-            body, even if earlier inserts succeeded. PostgreSQL checks the
-            owner UUID on insert, so an invalid UUID also causes this error.
+          description: A storage error occurred. The commit outcome may be unknown.
+        "503":
+          description: Import capacity is full, the pre-commit deadline expired or a lock was unavailable.
+          headers:
+            Retry-After:
+              description: Wait at least one second.
+              schema:
+                type: integer
+                enum: [1]
 
   /ads/{adID}:
     parameters:
@@ -251,7 +298,9 @@ components:
         price_cents:
           type: integer
           format: int64
-          description: Price in euro cents.
+          minimum: -9223372036854775808
+          maximum: 9223372036854775807
+          description: Price in whole euro cents.
           example: 15000
         photo_url:
           type: string
@@ -298,6 +347,7 @@ components:
       properties:
         ads:
           type: array
+          maxItems: 500
           nullable: true
           items:
             $ref: "#/components/schemas/ImportAdItem"
@@ -338,6 +388,7 @@ components:
 
     CreateAdBody:
       type: object
+      additionalProperties: false
       required: [title, price_cents, photo_url]
       properties:
         title:
@@ -346,7 +397,9 @@ components:
         price_cents:
           type: integer
           format: int64
-          description: Price in euro cents.
+          minimum: -9223372036854775808
+          maximum: 9223372036854775807
+          description: Price in whole euro cents.
           example: 15000
         photo_url:
           type: string
