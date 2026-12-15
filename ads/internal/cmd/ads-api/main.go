@@ -47,7 +47,7 @@ func (cfg Config) router(store adsdao.DAO) http.Handler {
 func newRouter(adDAO adsdao.DAO, users usersclient.UserClient, logger *slog.Logger) http.Handler {
 	return adshttp.NewRouter(adshttp.Usecases{
 		CreateAd:  usecase.NewCreateAdFunc(adDAO),
-		ImportAds: usecase.NewImportAdsFunc(adDAO),
+		ImportAds: usecase.NewImportAdsFunc(adDAO, logger),
 		GetAd:     usecase.NewGetAdByIDFunc(adDAO, users, logger),
 		DeleteAd:  usecase.NewDeleteAdByIDFunc(adDAO),
 		ListAds:   usecase.NewListAdsFunc(adDAO),

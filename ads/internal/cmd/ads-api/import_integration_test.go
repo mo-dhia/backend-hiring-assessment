@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -425,8 +426,23 @@ FROM expired`)
 	require.Equal(t, before, f.snapshot())
 }
 
+type receiptLog chan string
+
+func (l receiptLog) Write(data []byte) (int, error) {
+	select {
+	case l <- string(data):
+	default:
+	}
+	return len(data), nil
+}
+func (f *importFixture) loggingRouter(cfg *pgx.ConnConfig) (http.Handler, receiptLog) {
+	l := make(receiptLog, 4)
+	return newRouter(f.pool(cfg), nil, slog.New(slog.NewJSONHandler(l, nil))), l
+}
 func TestImportReceiptBindingPostgres(t *testing.T) {
 	f := setupImport(t)
+	var events receiptLog
+	f.router, events = f.loggingRouter(f.db.Config().Copy())
 	ids := f.submit("a", batchJSON, 201)
 	sibling := f.submit("b", batchJSON, 201)
 	other := resultIDs(t, postBatch(f.ctx, f.router, otherOwner, "a", batchJSON), 201)
@@ -434,6 +450,8 @@ func TestImportReceiptBindingPostgres(t *testing.T) {
 	require.NotEqual(t, ids, other)
 	f.replay("b", batchJSON, sibling)
 	require.Equal(t, other, resultIDs(t, postBatch(f.ctx, f.router, otherOwner, "a", batchJSON), 201))
+	f.submit("a", "{}", 409)
+	require.Empty(t, events)
 	f.exec("CREATE TEMP TABLE pristine AS TABLE import_receipts")
 	for _, change := range []string{
 		"request_hash=set_byte(request_hash,0,get_byte(request_hash,0)#1)",
@@ -456,4 +474,14 @@ func TestImportReceiptBindingPostgres(t *testing.T) {
 		f.replay("a", batchJSON, ids)
 		f.submit("a", "{}", 409)
 	}
+	select {
+	case line := <-events:
+		var fields map[string]string
+		require.NoError(t, json.Unmarshal([]byte(line), &fields))
+		delete(fields, "time")
+		require.Equal(t, map[string]string{"level": "ERROR", "msg": "invalid import receipt"}, fields)
+	case <-time.After(time.Second):
+		t.Fatal("missing redacted receipt warning")
+	}
+	require.Empty(t, events)
 }

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
@@ -87,6 +89,13 @@ func (tx *batchTx) Commit() error {
 }
 func (tx *batchTx) Rollback() error { tx.history = append(tx.history, "rollback"); return nil }
 
+type receiptLog chan string
+
+func (l receiptLog) Write(p []byte) (int, error) {
+	l <- string(p)
+	return len(p), nil
+}
+
 func TestImportAds(t *testing.T) {
 	boom := errors.New("storage")
 	busy := usecase.ErrImportBusy
@@ -116,7 +125,7 @@ func TestImportAds(t *testing.T) {
 			if tc.cancelAt == "commit" {
 				tx.atCommit = cancel
 			}
-			save := usecase.NewImportAdsFunc(batchPool{tx: tx, err: tc.begin})
+			save := usecase.NewImportAdsFunc(batchPool{tx: tx, err: tc.begin}, slog.Default())
 			input := req
 			if tc.insert != nil {
 				input.Ads = append(input.Ads, usecase.ImportItem{Title: "never reached"})
@@ -163,9 +172,19 @@ func TestImportAds(t *testing.T) {
 			if tc.want == dao.ErrBadReceipt || tc.want == dao.ErrImportConflict {
 				tx.onReceiptError = cancel
 			}
-			ids, err := usecase.NewImportAdsFunc(batchPool{tx: tx})(ctx, keyed)
+			events := make(receiptLog, 1)
+			logger := slog.New(slog.NewJSONHandler(events, nil))
+			ids, err := usecase.NewImportAdsFunc(batchPool{tx: tx}, logger)(ctx, keyed)
 			if tx.onReceiptError != nil {
 				require.ErrorIs(t, ctx.Err(), context.Canceled)
+			}
+			if tc.want == dao.ErrBadReceipt {
+				select {
+				case event := <-events:
+					require.Contains(t, event, "invalid import receipt")
+				case <-time.After(time.Second):
+					t.Fatal("cancellation hid a damaged receipt")
+				}
 			}
 			require.ErrorIs(t, err, tc.want)
 			require.Equal(t, "f01bc6cb91bc7f857ef85fd4af52370b8d5c26b858aed17ad340367a0d00d93f", fmt.Sprintf("%x", tx.batch.RequestHash))
@@ -194,7 +213,7 @@ func TestImportAds(t *testing.T) {
 		tx := &batchTx{ctx: t.Context(), prior: []domain.AdID{42}}
 		input := keyed
 		input.Ads = items
-		_, err := usecase.NewImportAdsFunc(batchPool{tx: tx})(tx.ctx, input)
+		_, err := usecase.NewImportAdsFunc(batchPool{tx: tx}, slog.Default())(tx.ctx, input)
 		require.NoError(t, err)
 		return tx.batch.RequestHash
 	}
@@ -204,7 +223,7 @@ func TestImportAds(t *testing.T) {
 		digest(usecase.ImportItem{PhotoURL: "a"}, usecase.ImportItem{Title: "bc"}))
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	save := usecase.NewImportAdsFunc(nil)
+	save := usecase.NewImportAdsFunc(nil, slog.Default())
 	_, err := save(ctx, req)
 	require.ErrorIs(t, err, busy)
 	ids, err := save(t.Context(), usecase.ImportAdsRequest{})

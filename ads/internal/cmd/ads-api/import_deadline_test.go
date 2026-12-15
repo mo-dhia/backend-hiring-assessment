@@ -18,6 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgproto3"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -143,7 +144,8 @@ func TestImportLostCommitPostgres(t *testing.T) {
 	cfg := f.db.Config().Copy()
 	cfg.Tracer = p
 	cfg.BuildFrontend = func(r io.Reader, w io.Writer) *pgproto3.Frontend { return pgproto3.NewFrontend(hideCommit{r, p}, w) }
-	h := Config{}.router(f.pool(cfg))
+	h, events := f.loggingRouter(cfg)
+	defer func() { assert.Empty(t, events) }()
 	ctx, cancel := context.WithTimeout(f.ctx, 1500*time.Millisecond)
 	defer cancel()
 	p.deadline, _ = ctx.Deadline()

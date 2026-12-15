@@ -203,6 +203,13 @@ unlocked receipts older than eight days per run. Check the affected
 count and investigate incomplete or damaged records before resuming.
 There is no automatic cleanup.
 
+Alert on `invalid import receipt` at error level. Pause imports and
+compare affected rows with a protected backup before repairing them.
+Do not bypass a damaged receipt with a new key. The message contains
+no customer data. Each router allows one log write at a time and waits
+a minute after it completes before reporting again. A blocked log sink
+or shutdown can hide incidents, so monitor HTTP errors separately.
+
 ## Deleting an ad
 
 `DELETE /ads/{adID}` permanently removes one ad. The service takes a signed 64-bit
