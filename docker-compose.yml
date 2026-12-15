@@ -2,14 +2,15 @@ services:
   ads-api:
     build:
       context: .
-      dockerfile: ads/internal/cmd/ads-api/Dockerfile
+      dockerfile: Dockerfile
+      target: ads
     environment:
       HTTP_ADDR: ":8080"
       IDENTITY_URL: http://users-api:8081
       IDENTITY_TIMEOUT: "${IDENTITY_TIMEOUT:-250ms}"
       DATABASE_URL: postgres://ads:ads@ads-database:5432/ads?sslmode=disable
     ports:
-      - "8080:8080"
+      - "127.0.0.1:${ADS_PORT:-8080}:8080"
     depends_on:
       ads-database:
         condition: service_healthy
@@ -20,17 +21,17 @@ services:
       retries: 20
 
   ads-database:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     environment:
       POSTGRES_USER: ads
       POSTGRES_PASSWORD: ads
       POSTGRES_DB: ads
     ports:
-      - "5432:5432"
+      - "127.0.0.1:${ADS_DB_PORT:-5432}:5432"
     volumes:
       - ./ads/internal/cmd/ads-api/dao/postgres/migrations:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ads -d ads"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ads -d ads"]
       interval: 2s
       timeout: 2s
       retries: 20
@@ -38,7 +39,8 @@ services:
   users-api:
     build:
       context: .
-      dockerfile: users/internal/cmd/users-api/Dockerfile
+      dockerfile: Dockerfile
+      target: users
     environment:
       HTTP_ADDR: ":8081"
     healthcheck:

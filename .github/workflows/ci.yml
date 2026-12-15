@@ -12,7 +12,7 @@ jobs:
   verify:
     name: Go and PostgreSQL
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -29,6 +29,7 @@ jobs:
           --health-interval 2s --health-timeout 5s --health-retries 20
 
     env:
+      GOTOOLCHAIN: local
       ADS_TEST_DATABASE_URL: postgres://ads_test:local_ci_test@127.0.0.1:5432/ads_ci?sslmode=disable
 
     steps:
@@ -37,12 +38,14 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
-          go-version-file: go.mod
+          go-version: "1.26.12"
           cache: false
 
       - name: Check modules, formatting and build
         run: |
           git rev-parse HEAD
+          go version
+          test "$(go env GOVERSION)" = go1.26.12
           go mod download
           go mod verify
           unformatted=$(git ls-files -z -- '*.go' | xargs -0 -r gofmt -l --)
@@ -56,42 +59,22 @@ jobs:
       - name: Test the result checker
         run: cd .github/ci && python3 -B -m unittest -v
 
-      - name: Check the Docker build context
+      - name: Verify the API, example payloads and build settings
         run: |
-          tmp=$(mktemp -d)
-          trap 'rm -rf "$tmp"' EXIT
-          mkdir "$tmp/context"
-          git archive HEAD | tar -x -C "$tmp/context"
-          # Include local-only files that a clean CI checkout would never contain.
-          mkdir "$tmp/context"/{.git,private}
-          touch "$tmp/context"/{.git/config,.env,private/notes.md,private/local.go}
-          touch "$tmp/context"/{ads,common,users}/.env.local
-          # An include for Go files can also match a directory at any depth.
-          shopt -s globstar
-          for dir in "$tmp/context"/{ads,common,users}/**/; do
-            mkdir "$dir/cache.go"
-            touch "$dir/cache.go"/{.env,x.go}
-          done
-          docker compose config --format json > "$tmp/compose.json"
-          for api in ads users; do
-            file="$api/internal/cmd/$api-api/Dockerfile"
-            jq -e --arg name "$api-api" --arg root "$PWD" --arg file "$file" '
-              .services[$name].build | .context == $root and .dockerfile == $file
-            ' "$tmp/compose.json"
-            test -f "$tmp/context/$file"
-            test ! -e "$tmp/context/$file.dockerignore"
-            test ! -L "$tmp/context/$file.dockerignore"
-          done
-          git ls-files -- go.mod go.sum 'ads/*.go' 'common/*.go' 'users/*.go' ':!*_test.go' > "$tmp/expected"
-          docker build -f - --output "type=local,dest=$tmp/src" "$tmp/context" <<'EOF_BUILD'
-          FROM scratch
-          COPY . /
-          EOF_BUILD
-          find "$tmp/src" ! -type d -printf '%P\n' | LC_ALL=C sort > "$tmp/actual"
-          diff -u "$tmp/expected" "$tmp/actual"
-          cd "$tmp/src"
-          CGO_ENABLED=0 go build -mod=readonly ./ads/internal/cmd/ads-api ./users/internal/cmd/users-api
-          echo 'Verified the shared build context and compiled both APIs from its files.'
+          python3.12 -m venv "$RUNNER_TEMP/spec"
+          source "$RUNNER_TEMP/spec/bin/activate"
+          python -m pip install --only-binary=:all: --require-hashes -r .github/ci/requirements.txt
+          docker compose config --format json > "$RUNNER_TEMP/compose.json"
+          python .github/ci/check-api.py
+          python .github/ci/policy.py "$RUNNER_TEMP/compose.json"
+
+      - name: Scan the Go source and verify both scanner modes
+        run: |
+          GOSUMDB=sum.golang.org go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          bash .github/ci/go-scan.sh source
+
+      - name: Verify the Docker build context
+        run: bash .github/ci/context.sh
 
       - name: Prepare the disposable database
         id: database
@@ -104,15 +87,18 @@ jobs:
           SQL
           test "$(psql -XAt "$ADS_TEST_DATABASE_URL" -c 'SELECT rolsuper FROM pg_roles WHERE rolname = current_user')" = f
 
+      - name: Exercise the schema cleanup check
+        run: bash .github/ci/check-db.sh control
+
       - name: Run Go tests with PostgreSQL and the race detector
         run: bash .github/ci/run-tests.sh
 
       - name: Check fixture cleanup and module files
         if: always() && steps.database.outcome == 'success'
         run: |
-          leaked=$(psql -XAt "$ADS_TEST_DATABASE_URL" -c "SELECT nspname FROM pg_namespace WHERE starts_with(nspname, 'delete_ad_')")
-          if [[ -n "$leaked" ]]; then
-            printf 'Unremoved schemas:\n%s\n' "$leaked"
-            exit 1
-          fi
+          bash .github/ci/check-db.sh verify
           git diff --exit-code -- go.mod go.sum
+
+      # The smoke tests run against the same images we build and scan here.
+      - name: Check database TCP startup
+        run: bash .github/ci/images.sh

@@ -173,12 +173,20 @@ the same field. Check the array before submitting it.
 ### Rolling out retries
 
 New databases run [migration 003](internal/cmd/ads-api/dao/postgres/migrations/003_import_receipts.sql)
-at first startup. Use this version only with a fresh, disposable database.
-If you have an existing volume, keep it attached and wait for the guarded
-upgrade command. Keep keyed imports off until the database and every
-server have been upgraded. Without 003, keyed requests fail with `500`.
-Unkeyed imports still work. Old servers ignore the header and can
-create duplicates.
+at first startup. Existing volumes need a separate upgrade. Keep keyed
+imports off until the database and every server have been upgraded.
+Without 003, keyed requests fail with `500`. Unkeyed imports still work.
+Old servers ignore the header and can create duplicates.
+
+1. Check clients for trailing JSON, repeated arrays, oversized batches
+   and invalid owners. Reconcile earlier partial imports and back up ads.
+2. Pause imports, including direct access to each instance. Check the
+   schema, apply 003 once and deploy compatible servers. Reapplying 003
+   fails because the table already exists. Do not reset the database.
+3. Try one batch and replay it. Verify the same IDs and a single set
+   of rows. Check large price filters, detail reads and owner-only
+   deletion before restoring traffic. Watch latency, `503` and `500`
+   responses. Stop on a mismatch or unexplained error increase.
 
 Roll forward or stay offline if the previous version lacks the signed
 price fix. Keep imports offline until every instance understands the
@@ -210,6 +218,53 @@ no customer data. Each router allows one log write at a time and waits
 a minute after it completes before reporting again. A blocked log sink
 or shutdown can hide incidents, so monitor HTTP errors separately.
 
+### Upgrading an existing Compose database
+
+Use this procedure **before** running `docker compose up` on an existing
+sample. The Postgres image stores data in an anonymous volume. Running
+`down` followed by `up` can attach a new, empty database. Rebuilding
+alone never runs initialization scripts on existing data.
+
+These steps assume the stock PostgreSQL 16 sample and exclusive access to
+its Docker daemon and project. Use Python 3, recent Docker Compose v2 and
+the same checkout location, project name and Docker context throughout.
+Stop all writers and disable restarts. Keep the original database running.
+Confirm the expected ads and volume against your own records first.
+
+```sh
+set -eu
+docker compose stop ads-api
+docker compose exec -T ads-database psql -X -U ads -d ads \
+  -c 'SELECT count(*), max(id) FROM ads'
+volume=$(python3 ads/upgrade.py capture)
+printf 'Original database volume %s\n' "$volume"
+```
+
+Save the volume name separately. Make and verify a backup outside that
+volume. For example, use `pg_dump -Fc` and restore the dump on a separate,
+empty PostgreSQL instance. Compare the rows, IDs and sequence state. If
+the volume is unknown, data is missing or any check fails, keep traffic
+off. Find the original volume or reconcile a verified backup offline.
+Never capture a replacement ID to bypass a mismatch.
+
+After verifying the backup, run these commands from the same shell.
+The [upgrade script](upgrade.py) checks the running database, table
+layout and version before recreating the container. It refuses a
+downgrade and checks the original volume again before applying 003 in
+one transaction. Use `migrate` only on a database that still needs 003.
+
+```sh
+set -eu
+python3 ads/upgrade.py recreate "$volume"
+python3 ads/upgrade.py migrate "$volume"
+docker compose exec -T ads-database psql -X -U ads -d ads \
+  -c 'SELECT count(*), max(id) FROM ads' -c '\d import_receipts'
+```
+
+Compare those results with the original data. Start the APIs with
+`docker compose up -d --build --wait` only after the checks pass.
+Keep outside writers blocked until the replay and read checks above pass.
+
 ## Deleting an ad
 
 `DELETE /ads/{adID}` permanently removes one ad. The service takes a signed 64-bit
@@ -221,9 +276,8 @@ The [OpenAPI contract](internal/cmd/ads-api/specs/openapi.yaml) describes the
 request. Use the sample's raw owner UUID in `Authorization`. The sample trusts
 this value, and public reads expose owner IDs.
 
-> **Run the examples on an isolated host.** Compose publishes API port 8080
-> and database port 5432 without specifying a host address. The loopback URL
-> in the example only controls where curl connects. See [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/#setting-the-default-bind-address-for-containers).
+> Run examples on an isolated host. The sample publishes the API and
+> PostgreSQL on loopback. Other local processes can still access both.
 
 | Status | Meaning |
 | --- | --- |
@@ -242,7 +296,7 @@ Build from a clean checkout on an isolated host. The shared build rules admit
 module files and non-test Go sources under `ads/`, `common/` and `users/`. Keep
 local Go files out of those directories when building images.
 
-From the repository root, run `docker compose up -d --build --wait` to build
+For a fresh installation, run `docker compose up -d --build --wait` to build
 the [sample stack](../README.md#launching-the-stack) and wait for its health checks.
 The example requires curl and Python 3. It creates a disposable listing and uses
 only the ID returned by that request. Expect `204` followed by `404`.
@@ -323,7 +377,8 @@ up its entire five-second shutdown window.
 
 Update strict JSON decoders to accept the new nullable field before rollout.
 Consumers should tolerate an absent field during a mixed deployment or rollback.
-Reverting the ads binary and Compose configuration requires no database migration.
+Username lookup itself requires no schema change. For a rollback, keep
+the signed price filters and [import safeguards](#rolling-out-retries).
 
 ## Run the tests
 
@@ -405,15 +460,29 @@ writes and recovery.
 The [Go and PostgreSQL job](../.github/workflows/ci.yml) runs on pull requests
 and pushes to `main`.
 
-1. Check modules and formatting, run `go vet`, build without cgo and test the
-   result checker.
-2. Export the shared Docker build context and compare the files with the
-   expected module files and non-test Go sources. Compile both services from
-   the exported files. This checks the file filter without starting containers
-   for the two APIs.
-3. Run the race suite against a disposable PostgreSQL 16 database. Confirm
-   the test role can create schemas and temporary tables without superuser
-   privileges, no delete or cancellation schemas remain and the module files are unchanged.
+1. Check Go 1.26.12, dependencies, formatting, `go vet`, compilation,
+   OpenAPI examples and the result checker. Run `govulncheck` on the
+   source with tests and verify detection in source and binary modes.
+2. Export the Docker build context, compare it with the expected files
+   and compile both APIs from those exact inputs.
+3. Run the race suite against PostgreSQL 16 with a non-superuser role.
+   Check for stray schemas and module changes even on test failure.
+4. Build both [Compose targets](../Dockerfile) without cache. Inspect the
+   compiler and scan the two actual executables. Verify the Trivy image
+   signature and scan both Alpine runtimes for high and critical findings,
+   including those without a fix. A test inventory checks that the same
+   scanner and database recognize a known issue.
+5. Delay fresh database initialization to verify TCP startup ordering.
+   Check seller lookup, price precision, import rollback and replay.
+   Rehearse the upgrade on a populated anonymous volume and verify that
+   unsafe volume, schema and version changes are rejected.
+
+The [image checks](../.github/ci/images.sh) need an isolated Linux Docker
+daemon. They create and remove disposable projects and volumes.
+Compose uses the shared build for both services. It does not use the
+original users Dockerfile. Signed package updates and advisory data can
+change between runs. Retain the exact tested images before deployment.
+Database operators must assess the PostgreSQL image separately.
 
 To run the checker tests and race suite locally, keep the disposable
 database running and set `ADS_TEST_DATABASE_URL` as above. From the repository
@@ -425,10 +494,10 @@ root, use Bash and Python 3.
 ```
 
 The [result checker](../.github/ci/check_tests.py) matches the package list
-from Go and requires each database scenario above to pass. It rejects skipped
+from Go and requires the critical API, database and shutdown tests to pass. It rejects skipped
 tests, incomplete results and packages with test files that run no tests.
 Packages without test files may skip. When adding or renaming an integration
-case, update both `REQUIRED` and the independent `CASES` fixture in the
+case, update both `REQUIRED` and the independent `CONTRACTS` fixture in the
 [checker tests](../.github/ci/test_check_tests.py). The [test script](../.github/ci/run-tests.sh)
 sets `GOFLAGS=-mod=readonly` so local test filters cannot silently reduce
 coverage. A failure from either Go or the checker fails the job. The checker
