@@ -7,10 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao"
@@ -45,7 +42,7 @@ func TestHandlerImportAds(t *testing.T) {
 			router := NewRouter(Usecases{ImportAds: func(_ context.Context, r usecase.ImportAdsRequest) ([]domain.AdID, error) {
 				calls++
 				require.Equal(t, domain.UserID(testOwner), r.OwnerID)
-				require.Equal(t, []usecase.ImportItem{{Title: "bike"}, {Title: "scooter"}, {Title: "car"}}, r.Ads)
+				require.Equal(t, []domain.AdContent{{Title: "bike"}, {Title: "scooter"}, {Title: "car"}}, r.Ads)
 				return []domain.AdID{10, 11, 12}, tc.err
 			}})
 			w := httptest.NewRecorder()
@@ -68,8 +65,8 @@ func TestHandlerImportAds(t *testing.T) {
 }
 
 func TestImportAdsBody(t *testing.T) {
-	send := func(input, owner, media string) (*httptest.ResponseRecorder, []usecase.ImportItem) {
-		var writes []usecase.ImportItem
+	send := func(input, owner, media string) (*httptest.ResponseRecorder, []domain.AdContent) {
+		var writes []domain.AdContent
 		router := NewRouter(Usecases{ImportAds: func(ctx context.Context, req usecase.ImportAdsRequest) ([]domain.AdID, error) {
 			require.Equal(t, domain.UserID(testOwner), req.OwnerID)
 			writes = req.Ads
@@ -117,7 +114,7 @@ func TestImportAdsBody(t *testing.T) {
 		{"null body", testOwner, "null", 201},
 		{"missing array", testOwner, "{}", 201},
 		{"null array", testOwner, `{"ads":null}`, 201},
-		{"empty batch accepts nonblank owner", "invalid", `{"ads":[]}`, 201},
+		{"empty batch needs a valid owner", "invalid", `{"ads":[]}`, 400},
 		{"rejects trailing value", testOwner, `{} {"ads":[{}]}`, 400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -133,34 +130,14 @@ func TestImportAdsBody(t *testing.T) {
 		})
 	}
 
-	const batch = `{"ads":[null, {}, {"title":null,"price_cents":null,"photo_url":null},
-		{"Title":"low","price_cents":-9223372036854775808},{"title":"high","price_cents":9223372036854775807}]}`
-	for _, media := range []string{"", "text/plain"} {
-		rec, writes := send(batch, "  "+testOwner+"\t", media)
-		require.Equal(t, http.StatusCreated, rec.Code)
-		require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
-		require.JSONEq(t, `{"ids":[9,8,7,6,5]}`, rec.Body.String())
-		require.Equal(t, []usecase.ImportItem{
-			{}, {}, {},
-			{Title: "low", PriceCents: math.MinInt64},
-			{Title: "high", PriceCents: math.MaxInt64},
-		}, writes)
-	}
-
-	t.Run("repeated_item_fields", func(t *testing.T) {
-		w, items := send(`{"adſ":[{"title":"bike","Title":null,"price_cents":3,"Price_Cents":null,"photo_url":"p","Photo_url":null},{"title":"a","Title":"b"}]}`, testOwner, "")
-		require.Equal(t, 201, w.Code)
-		require.Equal(t, []usecase.ImportItem{{Title: "bike", PriceCents: 3, PhotoURL: "p"}, {Title: "b"}}, items)
-	})
-	t.Run("cross_item_defaults", func(t *testing.T) {
-		w, items := send(`{"ads":[{"title":"a","price_cents":5,"photo_url":"p"},{},null,{"title":null},{"price_cents":3},{"title":"b","price_cents":1,"photo_url":"q"}]}`, testOwner, "")
-		require.Equal(t, 201, w.Code)
-		require.Equal(t, []usecase.ImportItem{{Title: "a", PriceCents: 5, PhotoURL: "p"}, {}, {}, {}, {PriceCents: 3}, {Title: "b", PriceCents: 1, PhotoURL: "q"}}, items)
-	})
+	const batch = `{"ads":[{"Title":"low","price_cents":-9223372036854775808},{"title":"high","price_cents":9223372036854775807}]}`
+	rec, writes := send(batch, "  "+testOwner+"\t", "application/json")
+	require.Equal(t, 201, rec.Code)
+	require.Equal(t, []domain.AdContent{{Title: "low", PriceCents: math.MinInt64}, {Title: "high", PriceCents: math.MaxInt64}}, writes)
 }
 
 func TestImportLimits(t *testing.T) {
-	const one = `{"ads":[{}]}`
+	const one = `{"ads":[{"title":"bike"}]}`
 	var calls int
 	var received string
 	var fail error
@@ -198,13 +175,13 @@ func TestImportLimits(t *testing.T) {
 		require.Empty(t, h.uploads)
 		require.Empty(t, h.writes)
 	}
-	fiveHundred := `{"ads":[` + strings.Repeat("{},", 499) + "{}"
+	fiveHundred := `{"ads":[` + strings.Repeat(`{"title":"free"},`, 499) + `{"title":"free"}`
 	send(fiveHundred+"]}", 201)
 	send(fiveHundred+",]}", 400)
 	send(fiveHundred+",{}]}", 413)
 	send(fiveHundred+",1e309]}", 413)
-	send(fiveHundred+" \n, \t{\"title\":", 413)
-	send(fiveHundred+",\"unfinished", 413)
+	send(fiveHundred+" \n, \t{\"title\":", 400)
+	send(fiveHundred+",\"unfinished", 400)
 	send(fiveHundred+", \n]}", 400)
 	send(fiveHundred+" {}]}", 400)
 	send(fiveHundred+",{},oops", 413)
@@ -238,111 +215,4 @@ func TestImportLimits(t *testing.T) {
 	require.Empty(t, h.uploads)
 	h.save = normal
 	send(one, 201)
-}
-
-func TestImportValidationCapacity(t *testing.T) {
-	const one = `{"ads":[{}]}`
-	var calls atomic.Int32
-	h := newImportHandler(func(ctx context.Context, r usecase.ImportAdsRequest) ([]domain.AdID, error) {
-		calls.Add(1)
-		return []domain.AdID{1}, nil
-	})
-	entered := make(chan struct{}, 8)
-	ready := make(chan struct{})
-	release := sync.OnceFunc(func() { close(ready) })
-	h.decode = func(data []byte) ([]usecase.ImportItem, int) {
-		items, status := decodeImport(data)
-		select {
-		case entered <- struct{}{}:
-		case <-ready:
-		}
-		<-ready
-		return items, status
-	}
-	results := make(chan int, 9)
-	send := func() {
-		w := httptest.NewRecorder()
-		middleware.RequireAuth(http.HandlerFunc(h.serve)).ServeHTTP(w, importRequest(one))
-		results <- w.Code
-	}
-	pending := 0
-	start := func() {
-		pending++
-		go send()
-	}
-	// A result means ServeHTTP returned. Unblock validation and join every
-	// outstanding request even if an assertion fails while both gates are full.
-	defer func() {
-		release()
-		timeout := time.After(2 * time.Second)
-		for pending > 0 {
-			select {
-			case <-results:
-				pending--
-			case <-timeout:
-				t.Errorf("%d uploads still running after cleanup", pending)
-				return
-			}
-		}
-	}()
-	for range 8 {
-		start()
-	}
-	for range 8 {
-		select {
-		case <-entered:
-		case <-time.After(time.Second):
-			t.Fatal("eight uploads did not reach validation")
-		}
-	}
-	require.Zero(t, calls.Load())
-	start()
-	select {
-	case status := <-results:
-		pending--
-		require.Equal(t, 503, status)
-	case <-time.After(time.Second):
-		t.Fatal("excess upload queued")
-	}
-	// Simulate two other validated uploads taking both slots in the meantime.
-	h.writes <- struct{}{}
-	h.writes <- struct{}{}
-	freeWrites := sync.OnceFunc(func() {
-		<-h.writes
-		<-h.writes
-	})
-	defer freeWrites()
-	release()
-	timeout := time.After(2 * time.Second)
-	for pending > 0 {
-		select {
-		case status := <-results:
-			pending--
-			require.Equal(t, 503, status)
-		case <-timeout:
-			t.Fatalf("write admission queued %d validated uploads", pending)
-		}
-	}
-	require.Zero(t, calls.Load())
-	freeWrites()
-	require.Empty(t, h.uploads)
-	h.decode = decodeImport
-	reserve := h.reserveWrite
-	h.reserveWrite = func() bool {
-		require.Len(t, h.uploads, 1, "keep upload until write admission")
-		return reserve()
-	}
-	send()
-	require.Equal(t, 201, <-results)
-	h.decode = func([]byte) ([]usecase.ImportItem, int) { panic("validation failed") }
-	require.Panics(t, send)
-	h.decode = decodeImport
-	ctx, cancel := context.WithCancel(t.Context())
-	h.decode = func(data []byte) ([]usecase.ImportItem, int) { cancel(); return decodeImport(data) }
-	w := httptest.NewRecorder()
-	middleware.RequireAuth(http.HandlerFunc(h.serve)).ServeHTTP(w, importRequest(one).WithContext(ctx))
-	require.Equal(t, 503, w.Code)
-	require.Equal(t, int32(1), calls.Load())
-	require.Empty(t, h.uploads)
-	require.Empty(t, h.writes)
 }

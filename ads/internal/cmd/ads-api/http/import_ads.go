@@ -25,10 +25,8 @@ type importAdsResponse struct {
 }
 
 type importHandler struct {
-	reserveWrite    func() bool
 	save            usecase.ImportAdsFunc
 	uploads, writes chan struct{}
-	decode          func([]byte) ([]usecase.ImportItem, int)
 }
 
 func handlerImportAds(save usecase.ImportAdsFunc) http.HandlerFunc {
@@ -37,9 +35,7 @@ func handlerImportAds(save usecase.ImportAdsFunc) http.HandlerFunc {
 
 func newImportHandler(save usecase.ImportAdsFunc) *importHandler {
 	// One router shares a ten-connection pool with interactive requests.
-	h := &importHandler{save: save, uploads: make(chan struct{}, 8), writes: make(chan struct{}, 2), decode: decodeImport}
-	h.reserveWrite = func() bool { return acquire(h.writes) }
-	return h
+	return &importHandler{save: save, uploads: make(chan struct{}, 8), writes: make(chan struct{}, 2)}
 }
 
 func acquire(slots chan struct{}) bool {
@@ -85,23 +81,23 @@ func (h *importHandler) serve(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	items, status := h.decode(data)
+	items, status := decodeImport(data)
 	if status != 0 {
 		w.WriteHeader(status)
 		return
 	}
 	owner := middleware.UserIDFromRequest(r)
-	if len(items) == 0 && key == "" {
-		writeIDs(w, []domain.AdID{})
-		return
-	}
 	if !domain.ValidOwnerUUID(owner) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	if len(items) == 0 && key == "" {
+		writeIDs(w, []domain.AdID{})
+		return
+	}
 	// Never queue decoded batches. Take a write slot before giving up the
 	// upload slot. A slow reader of the response must hold neither.
-	if ctx.Err() != nil || !h.reserveWrite() {
+	if ctx.Err() != nil || !acquire(h.writes) {
 		busy(w)
 		return
 	}
@@ -110,6 +106,8 @@ func (h *importHandler) serve(w http.ResponseWriter, r *http.Request) {
 
 	ids, err := h.persist(ctx, usecase.ImportAdsRequest{Key: key, OwnerID: owner, Ads: items})
 	switch {
+	case errors.Is(err, usecase.ErrEmptyAd):
+		w.WriteHeader(http.StatusBadRequest)
 	case errors.Is(err, dao.ErrImportConflict):
 		w.WriteHeader(http.StatusConflict)
 	case errors.Is(err, usecase.ErrImportBusy):
@@ -134,7 +132,7 @@ func writeIDs(w http.ResponseWriter, ids []domain.AdID) {
 
 // Decode one item at a time so a short body containing many empty objects
 // cannot allocate an unbounded slice. Keep the original JSON null defaults.
-func decodeImport(data []byte) ([]usecase.ImportItem, int) {
+func decodeImport(data []byte) ([]domain.AdContent, int) {
 	const bad = http.StatusBadRequest
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -142,7 +140,7 @@ func decodeImport(data []byte) ([]usecase.ImportItem, int) {
 	if err != nil || first != nil && first != json.Delim('{') {
 		return nil, bad
 	}
-	var items []usecase.ImportItem
+	var items []domain.AdContent
 	if first != nil {
 		if dec.More() {
 			name, err := dec.Token()
@@ -151,7 +149,7 @@ func decodeImport(data []byte) ([]usecase.ImportItem, int) {
 				return nil, bad
 			}
 			var status int
-			items, status = decodeItems(dec, data)
+			items, status = decodeItems(dec)
 			if status != 0 {
 				return nil, status
 			}
@@ -167,7 +165,7 @@ func decodeImport(data []byte) ([]usecase.ImportItem, int) {
 	return items, 0
 }
 
-func decodeItems(dec *json.Decoder, data []byte) ([]usecase.ImportItem, int) {
+func decodeItems(dec *json.Decoder) ([]domain.AdContent, int) {
 	const bad = http.StatusBadRequest
 	start, err := dec.Token()
 	if err != nil {
@@ -179,25 +177,21 @@ func decodeItems(dec *json.Decoder, data []byte) ([]usecase.ImportItem, int) {
 	if start != json.Delim('[') {
 		return nil, bad
 	}
-	var items []usecase.ImportItem
+	var items []domain.AdContent
 	for dec.More() {
 		if len(items) == maxImportAds {
-			// Check only for the start of another JSON value. A trailing
-			// comma is invalid, but item 501 need not finish or fit in a float.
-			const space = " \t\r\n"
-			tail := bytes.TrimLeft(data[dec.InputOffset():], space)
-			rest, comma := bytes.CutPrefix(tail, []byte(","))
-			rest = bytes.TrimLeft(rest, space)
-			if comma && len(rest) > 0 && strings.IndexByte(`{["-0123456789tfn`, rest[0]) >= 0 {
-				return nil, http.StatusRequestEntityTooLarge
+			// Only a complete extra value counts. A trailing comma is malformed.
+			var extra json.RawMessage
+			if dec.Decode(&extra) != nil {
+				return nil, bad
 			}
-			return nil, bad
+			return nil, http.StatusRequestEntityTooLarge
 		}
 		var item createAdBody
 		if err := dec.Decode(&item); err != nil || !validText(item.Title, item.PhotoURL) {
 			return nil, bad
 		}
-		items = append(items, usecase.ImportItem{Title: item.Title, PriceCents: item.PriceCents, PhotoURL: item.PhotoURL})
+		items = append(items, domain.AdContent(item))
 	}
 	if !consume(dec, ']') {
 		return nil, bad
