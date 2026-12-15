@@ -73,21 +73,37 @@ func (c *batchCall) wait(t *testing.T) *httptest.ResponseRecorder {
 
 func excess(t *testing.T, s *httptest.Server) {
 	t.Helper()
-	for _, body := range []string{"Content-Length: 42\r\n\r\n{", "Transfer-Encoding: chunked\r\n\r\n2a\r\n{", "Expect: 100-continue\r\nContent-Length: 42\r\n\r\n"} {
+	const oversize = "Expect: 100-continue\r\nIdempotency-Key: bad/key\r\nContent-Length: 1048577\r\n\r\n"
+	for _, tc := range []struct {
+		owner, body string
+		status      int
+	}{
+		{batchOwner, "Content-Length: 42\r\n\r\n{", 503},
+		{batchOwner, "Transfer-Encoding: chunked\r\n\r\n2a\r\n{", 503},
+		{batchOwner, "Expect: 100-continue\r\nContent-Length: 42\r\n\r\n", 503},
+		{batchOwner, oversize, 503},
+		{" ", oversize, 401},
+	} {
 		c, err := net.DialTimeout("tcp", s.Listener.Addr().String(), time.Second)
 		require.NoError(t, err)
 		defer c.Close()
 		require.NoError(t, c.SetDeadline(time.Now().Add(time.Second)))
-		_, err = fmt.Fprintf(c, "POST /ads/import HTTP/1.1\r\nHost: localhost\r\nAuthorization: %s\r\n%s", batchOwner, body)
+		_, err = fmt.Fprintf(c, "POST /ads/import HTTP/1.1\r\nHost: localhost\r\nAuthorization: %s\r\n%s", tc.owner, tc.body)
 		require.NoError(t, err)
 		wire, err := io.ReadAll(c)
 		require.NoError(t, err, "excess upload stalled")
 		resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(wire)), nil)
 		require.NoError(t, err)
-		require.Equal(t, 503, resp.StatusCode)
-		require.Equal(t, "1", resp.Header.Get("Retry-After"))
+		require.Equal(t, tc.status, resp.StatusCode)
+		if tc.status == 503 {
+			require.Equal(t, []string{"1"}, resp.Header.Values("Retry-After"))
+		} else {
+			require.Empty(t, resp.Header.Values("Retry-After"))
+		}
 		require.True(t, resp.Close)
-		require.True(t, bytes.HasSuffix(wire, []byte("\r\n\r\n")))
+		_, body, ok := bytes.Cut(wire, []byte("\r\n\r\n"))
+		require.True(t, ok)
+		require.Empty(t, body)
 		require.NoError(t, resp.Body.Close())
 	}
 }
@@ -181,6 +197,7 @@ func TestManualDuringImportPostgres(t *testing.T) {
 		}
 	}))
 	defer s.Close()
+	ids := f.submit("again", batchJSON, 201)
 	fill := func(whileFull func()) {
 		t.Helper()
 		var uploads []net.Conn
@@ -190,6 +207,9 @@ func TestManualDuringImportPostgres(t *testing.T) {
 			}
 		}()
 		for i := range 8 {
+			if i == 2 && whileFull != nil {
+				f.replay("again", batchJSON, ids)
+			}
 			c, err := net.DialTimeout("tcp", s.Listener.Addr().String(), time.Second)
 			require.NoError(t, err)
 			uploads = append(uploads, c)
@@ -227,7 +247,7 @@ func TestManualDuringImportPostgres(t *testing.T) {
 		w := httptest.NewRecorder()
 		f.router.ServeHTTP(w, r)
 		require.Equal(t, 201, w.Code)
-		require.Equal(t, "manual", f.rows()[0].Title)
+		require.Equal(t, "manual", f.rows()[2].Title)
 	})
 	join()
 	before := f.snapshot()
@@ -244,13 +264,14 @@ func TestManualDuringImportPostgres(t *testing.T) {
 }
 
 type queryTrace struct {
-	mu       sync.Mutex
-	cmds     []string
-	failures []string
+	beforeUpdate func(uint32)
+	mu           sync.Mutex
+	cmds         []string
+	failures     []string
 }
 type queryTag struct{}
 
-func (tr *queryTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+func (tr *queryTrace) TraceQueryStart(ctx context.Context, c *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
 	fields := strings.Fields(strings.ToLower(d.SQL))
 	cmd := fields[0]
 	if cmd == "insert" {
@@ -262,6 +283,9 @@ func (tr *queryTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.Tr
 	tr.mu.Lock()
 	tr.cmds = append(tr.cmds, cmd)
 	tr.mu.Unlock()
+	if cmd == "update import_receipts" && tr.beforeUpdate != nil {
+		tr.beforeUpdate(c.PgConn().PID())
+	}
 	return context.WithValue(ctx, queryTag{}, cmd)
 }
 func (tr *queryTrace) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryEndData) {
@@ -274,6 +298,8 @@ func (tr *queryTrace) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, d pgx.Trac
 }
 
 func TestImportInsertLockPostgres(t *testing.T) {
+	t.Run("keyed", func(t *testing.T) { receiptLock(t, false) })
+	t.Run("finalize", func(t *testing.T) { receiptLock(t, true) })
 	t.Run("unkeyed", func(t *testing.T) {
 		f := setupImport(t)
 		trace := new(queryTrace)
@@ -295,4 +321,143 @@ func TestImportInsertLockPostgres(t *testing.T) {
 		require.Equal(t, before, f.snapshot())
 		f.checkBatch(resultIDs(t, postBatch(f.ctx, h, batchOwner, "", batchJSON), 201))
 	})
+}
+
+func receiptLock(t *testing.T, finalize bool) {
+	f := setupImport(t)
+	before := f.snapshot()
+	trace := new(queryTrace)
+	cfg := f.db.Config().Copy()
+	cfg.RuntimeParams["lock_timeout"] = "1s"
+	cfg.Tracer = trace
+	h := Config{}.router(f.pool(cfg))
+	ready := make(chan uint32, 1)
+	release := make(chan struct{})
+	blocker := f.hold("SET LOCAL lock_timeout='2s'")
+	if finalize {
+		var location string
+		require.NoError(t, f.db.QueryRow(f.ctx, `SELECT spcname FROM pg_database JOIN pg_tablespace ON dattablespace=pg_tablespace.oid WHERE datname=current_database()`).Scan(&location))
+		require.Equal(t, "pg_default", location, "the cleanup index must stay in the disposable database's default tablespace")
+		trace.beforeUpdate = func(pid uint32) {
+			ready <- pid
+			select {
+			case <-release:
+			case <-time.After(4 * time.Second):
+			}
+		}
+	} else {
+		f.exec(`INSERT INTO import_receipts(owner_id,key_hash,request_hash,item_count) VALUES($1,sha256('busy'::bytea),sha256('data'::bytea),2)`, batchOwner)
+	}
+	run := f.start(h, "busy", batchJSON, 8*time.Second)
+	failed := "insert import_receipts 55P03"
+	if finalize {
+		var pid uint32
+		select {
+		case pid = <-ready:
+		case <-time.After(2 * time.Second):
+			t.Fatal("missing receipt UPDATE")
+		}
+		// PostgreSQL 16 can acquire the index lock after an untargeted
+		// ON CONFLICT. The transaction rolls back this no-op DDL.
+		_, err := blocker.Exec(f.ctx, "ALTER INDEX import_receipts_completed SET TABLESPACE pg_default")
+		close(release)
+		require.NoError(t, err, "could not establish the cleanup-index contention fixture")
+		f.waiters(1)
+		var waiting bool
+		require.NoError(t, f.db.QueryRow(f.ctx, `SELECT EXISTS (SELECT FROM pg_locks WHERE pid=$1 AND relation='import_receipts_completed'::regclass AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))`, pid).Scan(&waiting))
+		require.True(t, waiting)
+		failed = "update import_receipts 55P03"
+	} else {
+		f.waiters(1)
+	}
+	w := run.wait(t)
+	require.Equal(t, []string{failed}, trace.failures)
+	require.NotContains(t, trace.cmds, "commit")
+	if finalize {
+		require.Equal(t, 2, strings.Count(strings.Join(trace.cmds, ","), "insert ads"))
+	}
+	resultIDs(t, w, 503)
+	f.waiters(0)
+	if finalize {
+		// A third session would wait on the index when planning this read.
+		require.Equal(t, before, f.snapshot())
+	} else {
+		observer, err := pgx.ConnectConfig(f.ctx, f.db.Config().Copy())
+		require.NoError(t, err)
+		defer observer.Close(f.ctx)
+		independent := *f
+		independent.db = observer
+		require.Equal(t, before, independent.snapshot())
+	}
+	require.NoError(t, blocker.Rollback(f.ctx))
+	require.Equal(t, before, f.snapshot())
+	trace.beforeUpdate = nil
+	ids := resultIDs(t, postBatch(f.ctx, h, batchOwner, "busy", batchJSON), 201)
+	f.checkBatch(ids)
+	f.replay("busy", batchJSON, ids)
+}
+
+func TestConcurrentImportPostgres(t *testing.T) {
+	for _, scenario := range []string{"identical", "conflict", "cancel_holder", "timeout_waiter"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := setupImport(t)
+			cfg := f.db.Config().Copy()
+			cfg.RuntimeParams["default_transaction_isolation"] = "repeatable read"
+			cfg.AfterConnect = func(ctx context.Context, c *pgconn.PgConn) error {
+				result, err := c.Exec(ctx, "SHOW default_transaction_isolation").ReadAll()
+				if err != nil {
+					return err
+				}
+				if string(result[0].Rows[0][0]) != "repeatable read" {
+					return errors.New("wrong isolation fixture")
+				}
+				return nil
+			}
+			left, right := Config{}.router(f.pool(cfg)), Config{}.router(f.pool(cfg.Copy()))
+			before := f.snapshot()
+			blocker := f.hold("LOCK TABLE ads IN SHARE MODE")
+			first := f.start(left, "race", batchJSON, 8*time.Second)
+			f.waiters(1)
+			body, budget := batchJSON, 8*time.Second
+			if scenario == "conflict" {
+				body = "{}"
+			}
+			if scenario == "timeout_waiter" {
+				budget = time.Second
+			}
+			second := f.start(right, "race", body, budget)
+			require.Eventually(t, func() bool {
+				var found bool
+				err := f.db.QueryRow(f.ctx, `SELECT EXISTS (
+      SELECT FROM pg_locks waiting JOIN pg_locks holder ON holder.pid=ANY(pg_blocking_pids(waiting.pid))
+      WHERE NOT waiting.granted AND waiting.locktype='transactionid' AND NOT holder.granted
+      AND holder.relation='ads'::regclass AND pg_backend_pid()=ANY(pg_blocking_pids(holder.pid)))`).Scan(&found)
+				return err == nil && found
+			}, 2*time.Second, 10*time.Millisecond, "waiter must block on the first receipt")
+			require.Equal(t, before, f.snapshot())
+			if scenario == "timeout_waiter" {
+				resultIDs(t, second.wait(t), 503)
+			}
+			if scenario == "cancel_holder" {
+				first.cancel()
+				resultIDs(t, first.wait(t), 503)
+				f.waiters(1)
+			}
+			require.NoError(t, blocker.Rollback(f.ctx))
+			winner := first
+			if scenario == "cancel_holder" {
+				winner = second
+			}
+			ids := resultIDs(t, winner.wait(t), 201)
+			switch scenario {
+			case "identical":
+				require.Equal(t, ids, resultIDs(t, second.wait(t), 201))
+			case "conflict":
+				resultIDs(t, second.wait(t), 409)
+			}
+			f.checkBatch(ids)
+			f.countReceipts(1)
+			f.replay("race", batchJSON, ids)
+		})
+	}
 }

@@ -107,18 +107,45 @@ For example, in `{"ids":[1,2]}`, ID 1 belongs to the bike and ID 2 to the helmet
 batches. The server saves each batch in one transaction. If a row fails,
 none of that batch is published. Separate requests commit independently.
 
-The upload and database work share ten seconds. If the response is lost
-or a commit fails, check what was saved before resending. A repeat request
-can publish the whole batch twice.
+### Retrying a batch
+
+Choose a fresh `Idempotency-Key` for each batch and save it with the
+request. Use one header with 1 to 128 ASCII letters, digits, dots,
+underscores or hyphens. On a fresh installation, run this twice with
+the same key. Both responses should contain the same IDs.
+
+```sh
+curl -i http://127.0.0.1:8080/ads/import \
+  -H 'Authorization: aaaaaaaa-0000-0000-0000-000000000001' \
+  -H 'Idempotency-Key: catalog-42.batch-1' \
+  -H 'Content-Type: application/json' \
+  -d '{"ads":[{"title":"Bike","price_cents":12000,"photo_url":""}]}'
+```
+
+Upload and storage share ten seconds. A lost reply or a `500` can mean
+the batch committed. For seven days from the first successful import,
+repeat the same owner, key and batch. You get the original IDs in order,
+even if someone has since deleted an ad. A retry never restores that ad.
+The comparison uses decoded fields in ad order, so whitespace and
+object field order do not matter. Keys are case sensitive.
+
+**Without a key, check the saved ads before resending.** Resubmitting
+can create duplicates. The same risk applies after the retry window.
+Never recycle a key. The server does not retry imports for you.
+`POST /ads` ignores this header.
 
 | Status | What to check |
 | --- | --- |
 | `401` | The owner header was missing or blank. The API checks it before decoding the body. |
-| `400` | Send a nonempty body. Check the owner UUID, syntax, field names and types. No ads were saved. |
+| `400` | Send a nonempty body. Check the key, owner UUID, syntax, field names and types. No ads were saved. |
 | `408` | The upload took too long. |
+| `409` | This owner already used the key for different ads. Compare the original request before taking any action. |
 | `413` | Limit the upload to 1 MiB or split the batch. The 501st item takes priority over later input errors. |
 | `500` | The outcome may be uncertain. Check for a completed batch. |
 | `503` | The service is busy, the deadline expired before commit or a lock was unavailable. Wait at least the second specified by `Retry-After`. |
+
+Before reading the body, the API checks the owner header, available
+capacity, the key and the declared size, in that order.
 
 Each process accepts eight simultaneous import uploads and reserves at
 most two of its ten database connections for imports. Extra requests get
@@ -130,8 +157,11 @@ Send only one `ads` field. Repeating it, even with a change of case,
 returns `400`.
 
 The sample trusts the header. A nonempty batch with an invalid owner UUID
-now returns `400`. An empty batch still accepts any nonblank owner and
-returns `201` with `{"ids":[]}`.
+now returns `400`. An empty batch without a key accepts any nonblank owner
+and returns `201` with `{"ids":[]}`. With a key, even an empty batch
+requires a valid UUID and reserves the key. Anyone who can supply another
+owner's UUID can reserve their keys or replay a known request. Restrict
+access to trusted callers and rate limit uploads.
 
 Send each field at most once. The decoder treats `Title` and `title` as
 the same field. Check the array before submitting it.
@@ -139,6 +169,39 @@ the same field. Check the array before submitting it.
 - `{"ads":null}`, `{"ads":[]}`, `{}` and a JSON `null` body create no ads.
 - `{"ads":[null]}` and `{"ads":[{}]}` each create **one ad** with empty
   strings and a zero price. Missing or null fields also use these defaults.
+
+### Rolling out retries
+
+New databases run [migration 003](internal/cmd/ads-api/dao/postgres/migrations/003_import_receipts.sql)
+at first startup. Use this version only with a fresh, disposable database.
+If you have an existing volume, keep it attached and wait for the guarded
+upgrade command. Keep keyed imports off until the database and every
+server have been upgraded. Without 003, keyed requests fail with `500`.
+Unkeyed imports still work. Old servers ignore the header and can
+create duplicates.
+
+Roll forward or stay offline if the previous version lacks the signed
+price fix. Keep imports offline until every instance understands the
+same receipt format. Shutdown allows five seconds, so interrupted
+requests can still need reconciliation. A database lock can outlive
+the caller while PostgreSQL processes cancellation.
+
+Each receipt stores the owner UUID, hashes of the key and batch, the item
+count, completion time, ordered IDs and a checksum. This lets you
+import identical ads in different batches and retry safely across restarts.
+Checking ad contents alone would
+discard intentional repeats. The checksum catches accidental damage.
+A missing row, changed lookup key or privileged database rewrite can
+defeat replay protection.
+
+Back up and restore ads and receipts together. Before cleanup, pause
+imports, confirm the database clock and reconcile uncertain writes.
+Agree on retention and erasure with the data owner. Run the
+[cleanup query](internal/cmd/ads-api/dao/postgres/expire_receipts.sql)
+as a separate maintenance operation. It removes up to 500 intact,
+unlocked receipts older than eight days per run. Check the affected
+count and investigate incomplete or damaged records before resuming.
+There is no automatic cleanup.
 
 ## Deleting an ad
 
@@ -263,8 +326,11 @@ requests canceled before execution and error mapping. Database tests skip
 when `ADS_TEST_DATABASE_URL` is unset. Use `-v` to see the skip reason.
 
 `TestHeadAd` checks the bytes sent over HTTP and counts seller lookups.
-`TestImportAdsBody` checks which inputs reach the create operation.
+`TestImportAdsBody` checks which inputs reach the import operation.
 `TestHandlerImportAds` checks ID order and what happens when a write fails.
+The PostgreSQL tests check atomicity, competing retries, canceled uploads,
+lost commit replies, recovery after shutdown and cleanup on seeded data.
+They also time list and detail reads while both import writes are blocked.
 
 ### PostgreSQL tests
 

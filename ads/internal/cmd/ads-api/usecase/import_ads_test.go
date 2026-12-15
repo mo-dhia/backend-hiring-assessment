@@ -29,13 +29,39 @@ func (p batchPool) Begin(ctx context.Context) (dao.Tx, error) {
 
 type batchTx struct {
 	dao.Tx
-	ctx                   context.Context
-	history               []string
-	inserted              []dao.CreateAdRequest
-	insertErr, commitErr  error
-	afterInsert, atCommit func()
+	batch                   dao.ImportBatch
+	prior, result           []domain.AdID
+	reserveErr, completeErr error
+	ctx                     context.Context
+	history                 []string
+	inserted                []dao.CreateAdRequest
+	insertErr, commitErr    error
+	afterInsert, atCommit   func()
+	onReceiptError          context.CancelFunc
 }
 
+func (tx *batchTx) ReserveImport(ctx context.Context, b dao.ImportBatch) ([]domain.AdID, error) {
+	if ctx != tx.ctx {
+		panic("changed reservation context")
+	}
+	tx.batch = b
+	tx.history = append(tx.history, "reserve")
+	if tx.reserveErr != nil && tx.onReceiptError != nil {
+		tx.onReceiptError()
+	}
+	return tx.prior, tx.reserveErr
+}
+func (tx *batchTx) CompleteImport(ctx context.Context, b dao.ImportBatch, ids []domain.AdID) error {
+	if b != tx.batch || ctx != tx.ctx {
+		panic("changed import")
+	}
+	tx.result = ids
+	tx.history = append(tx.history, "complete")
+	if tx.completeErr != nil && tx.onReceiptError != nil {
+		tx.onReceiptError()
+	}
+	return tx.completeErr
+}
 func (tx *batchTx) CreateAd(ctx context.Context, r dao.CreateAdRequest) (domain.AdID, error) {
 	if tx.ctx != ctx {
 		panic("changed insert context")
@@ -114,6 +140,68 @@ func TestImportAds(t *testing.T) {
 			}
 		})
 	}
+	keyed := req
+	keyed.Key = "v1"
+	for _, tc := range []struct {
+		name                    string
+		reserve, complete, want error
+		prior                   []domain.AdID
+	}{
+		{name: "save"}, {name: "replay", prior: []domain.AdID{11, 12}},
+		{name: "conflict", reserve: dao.ErrImportConflict, want: dao.ErrImportConflict},
+		{name: "corrupt prior result", reserve: fmt.Errorf("read: %w", dao.ErrBadReceipt), want: dao.ErrBadReceipt},
+		{name: "corrupt completion", complete: dao.ErrBadReceipt, want: dao.ErrBadReceipt},
+		{name: "read failure", reserve: boom, want: boom},
+		{name: "claim lock", reserve: lock, want: busy},
+		{name: "completion failed", complete: boom, want: boom},
+		{name: "completion lock", complete: lock, want: busy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			tx := &batchTx{ctx: ctx, prior: tc.prior, reserveErr: tc.reserve, completeErr: tc.complete}
+			if tc.want == dao.ErrBadReceipt || tc.want == dao.ErrImportConflict {
+				tx.onReceiptError = cancel
+			}
+			ids, err := usecase.NewImportAdsFunc(batchPool{tx: tx})(ctx, keyed)
+			if tx.onReceiptError != nil {
+				require.ErrorIs(t, ctx.Err(), context.Canceled)
+			}
+			require.ErrorIs(t, err, tc.want)
+			require.Equal(t, "f01bc6cb91bc7f857ef85fd4af52370b8d5c26b858aed17ad340367a0d00d93f", fmt.Sprintf("%x", tx.batch.RequestHash))
+			require.Equal(t, "3bfc269594ef649228e9a74bab00f042efc91d5acc6fbee31a382e80d42388fe", fmt.Sprintf("%x", tx.batch.KeyHash))
+			require.Equal(t, keyed.OwnerID, tx.batch.Owner)
+			require.Equal(t, 2, tx.batch.Count)
+			if tc.want != nil {
+				require.Nil(t, ids)
+			}
+			if tc.reserve != nil || tc.prior != nil {
+				require.Equal(t, tc.prior, ids)
+				require.Equal(t, []string{"reserve", "rollback"}, tx.history)
+				return
+			}
+			require.Equal(t, []domain.AdID{9, 8}, tx.result)
+			want := []string{"reserve", "insert", "insert", "complete"}
+			if tc.complete == nil {
+				want = append(want, "commit")
+				require.Equal(t, tx.result, ids)
+			}
+			require.Equal(t, append(want, "rollback"), tx.history)
+		})
+	}
+	// Moving a byte between fields or between adjacent items changes the batch.
+	digest := func(items ...usecase.ImportItem) [32]byte {
+		tx := &batchTx{ctx: t.Context(), prior: []domain.AdID{42}}
+		input := keyed
+		input.Ads = items
+		_, err := usecase.NewImportAdsFunc(batchPool{tx: tx})(tx.ctx, input)
+		require.NoError(t, err)
+		return tx.batch.RequestHash
+	}
+	require.NotEqual(t, digest(usecase.ImportItem{Title: "ab", PhotoURL: "c"}),
+		digest(usecase.ImportItem{Title: "a", PhotoURL: "bc"}))
+	require.NotEqual(t, digest(usecase.ImportItem{PhotoURL: "ab"}, usecase.ImportItem{Title: "c"}),
+		digest(usecase.ImportItem{PhotoURL: "a"}, usecase.ImportItem{Title: "bc"}))
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	save := usecase.NewImportAdsFunc(nil)

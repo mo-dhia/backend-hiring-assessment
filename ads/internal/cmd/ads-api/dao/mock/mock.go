@@ -77,3 +77,13 @@ func (m *Mock) Commit() error {
 func (m *Mock) Rollback() error {
 	return m.Called().Error(0)
 }
+
+func (m *Mock) ReserveImport(ctx context.Context, batch adsdao.ImportBatch) ([]domain.AdID, error) {
+	args := m.Called(ctx, batch)
+	ids, _ := args.Get(0).([]domain.AdID)
+	return ids, args.Error(1)
+}
+
+func (m *Mock) CompleteImport(ctx context.Context, batch adsdao.ImportBatch, ids []domain.AdID) error {
+	return m.Called(ctx, batch, ids).Error(0)
+}

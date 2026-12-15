@@ -12,6 +12,7 @@ import (
 type ImportAdsFunc func(context.Context, ImportAdsRequest) ([]domain.AdID, error)
 
 type ImportAdsRequest struct {
+	Key     string
 	OwnerID domain.UserID
 	Ads     []ImportItem
 }
@@ -31,6 +32,11 @@ func lockUnavailable(err error) bool {
 
 // A deadline before Commit prevents the batch from being published.
 func beforeCommit(ctx context.Context, err error) error {
+	// A cancellation racing with a confirmed receipt result must not turn
+	// a conflict or damaged receipt into a request to retry.
+	if errors.Is(err, dao.ErrBadReceipt) || errors.Is(err, dao.ErrImportConflict) {
+		return err
+	}
 	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || lockUnavailable(err) {
 		return ErrImportBusy
 	}
@@ -41,7 +47,7 @@ func beforeCommit(ctx context.Context, err error) error {
 func NewImportAdsFunc(db dao.DAO) ImportAdsFunc {
 	return func(ctx context.Context, req ImportAdsRequest) ([]domain.AdID, error) {
 		ids := make([]domain.AdID, 0, len(req.Ads))
-		if len(req.Ads) == 0 {
+		if len(req.Ads) == 0 && req.Key == "" {
 			return ids, nil
 		}
 		if ctx.Err() != nil {
@@ -53,6 +59,17 @@ func NewImportAdsFunc(db dao.DAO) ImportAdsFunc {
 		}
 		defer func() { _ = tx.Rollback() }()
 
+		var batch dao.ImportBatch
+		if req.Key != "" {
+			batch = req.batch()
+			prior, err := tx.ReserveImport(ctx, batch)
+			if err != nil {
+				return nil, beforeCommit(ctx, err)
+			}
+			if prior != nil {
+				return prior, nil
+			}
+		}
 		for _, ad := range req.Ads {
 			if ctx.Err() != nil {
 				return nil, ErrImportBusy
@@ -62,6 +79,11 @@ func NewImportAdsFunc(db dao.DAO) ImportAdsFunc {
 				return nil, beforeCommit(ctx, err)
 			}
 			ids = append(ids, id)
+		}
+		if req.Key != "" {
+			if err := tx.CompleteImport(ctx, batch, ids); err != nil {
+				return nil, beforeCommit(ctx, err)
+			}
 		}
 		if ctx.Err() != nil {
 			return nil, ErrImportBusy

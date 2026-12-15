@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -25,20 +26,33 @@ const (
 )
 
 type importFixture struct {
-	t      *testing.T
-	ctx    context.Context
-	db     *pgx.Conn
-	router http.Handler
+	migrated bool
+	t        *testing.T
+	ctx      context.Context
+	db       *pgx.Conn
+	router   http.Handler
 }
 
-func setupImport(t *testing.T) *importFixture {
+func preMigration(t *testing.T) *importFixture {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	t.Cleanup(cancel)
 	store, conn := newDeleteTestStore(t, ctx, deleteTestConfig(t))
-	f := &importFixture{t, ctx, conn, Config{}.router(store)}
+	f := &importFixture{false, t, ctx, conn, Config{}.router(store)}
 	f.exec("ALTER SEQUENCE ads_id_seq RESTART WITH 9007199254740993")
 	return f
+}
+
+func setupImport(t *testing.T) *importFixture {
+	f := preMigration(t)
+	f.exec(f.migration())
+	f.migrated = true
+	return f
+}
+func (f *importFixture) migration() string {
+	data, err := os.ReadFile("dao/postgres/migrations/003_import_receipts.sql")
+	require.NoError(f.t, err)
+	return string(data)
 }
 
 func (f *importFixture) exec(q string, args ...any) {
@@ -61,6 +75,11 @@ func (f *importFixture) snapshot() string {
 	f.t.Helper()
 	var data string
 	require.NoError(f.t, f.db.QueryRow(f.ctx, `SELECT jsonb_agg(a ORDER BY id)::text FROM ads a`).Scan(&data))
+	if f.migrated {
+		var receipts string
+		require.NoError(f.t, f.db.QueryRow(f.ctx, `SELECT coalesce(jsonb_agg(r ORDER BY owner_id,key_hash)::text,'[]') FROM import_receipts r`).Scan(&receipts))
+		data += receipts
+	}
 	return data
 }
 
@@ -149,10 +168,14 @@ func TestImportAdsPostgres(t *testing.T) {
 		require.Len(t, f.rows(), 4)
 	})
 
+	t.Run("commit_rejection", func(t *testing.T) { commitRejection(t, "reject") })
 	t.Run("unkeyed_commit_rejection", func(t *testing.T) {
-		commitRejection(t, "", "ads")
+		commitRejection(t, "")
 	})
 
+	t.Run("keyed", testKeyedImport)
+	t.Run("missing_migration", testMissingMigration)
+	t.Run("maintenance", testReceiptCleanup)
 	t.Run("manual", func(t *testing.T) {
 		f := setupImport(t)
 		for _, owner := range []string{"invalid", batchOwner} {
@@ -186,13 +209,45 @@ func TestImportAdsPostgres(t *testing.T) {
 				require.Equal(t, tc.want[i].ID, ids[i])
 			}
 			require.Equal(t, tc.want, f.rows())
+			first := f.snapshot()
+			keyed := f.submit("normalized", tc.body, 201)
+			require.Len(t, keyed, len(ids))
+			require.NotEqual(t, first, f.snapshot())
+			var explicit []map[string]any
+			for _, v := range tc.want {
+				explicit = append(explicit, map[string]any{"title": v.Title, "price_cents": v.Price, "photo_url": v.Photo})
+			}
+			payload, err := json.Marshal(map[string]any{"ads": explicit})
+			require.NoError(t, err)
+			rows := f.rows()
+			require.Len(t, rows, len(tc.want)*2)
+			for i := range keyed {
+				want := tc.want[i]
+				want.ID = keyed[i]
+				require.Equal(t, want, rows[len(ids)+i])
+			}
+			f.replay("normalized", string(payload), keyed)
+			saved := f.snapshot()
+			changed := batchJSON
+			if tc.name == "repeated_item_fields" {
+				changed = strings.Replace(tc.body, `"Title":null`, `"Title":"desk"`, 1)
+			}
+			f.submit("normalized", changed, 409)
+			require.Equal(t, saved, f.snapshot())
 		})
 	}
 }
 
-func commitRejection(t *testing.T, key, table string) {
+func commitRejection(t *testing.T, key string) {
 	t.Helper()
 	f := setupImport(t)
+	table, event, condition := "ads", "INSERT", ""
+	if key != "" {
+		// The initial reservation is incomplete. Only reject COMMIT if the
+		// application saved the result of this batch in the same transaction.
+		table, event = "import_receipts", "UPDATE"
+		condition = "WHEN (OLD.completed_at IS NULL AND NEW.completed_at IS NOT NULL AND NEW.ad_ids IS NOT NULL AND NEW.result_hash IS NOT NULL)"
+	}
 	// A sequence records that COMMIT reached the trigger even after rollback.
 	f.exec(fmt.Sprintf(`CREATE SEQUENCE commit_seen;
  CREATE FUNCTION reject_commit() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -200,15 +255,205 @@ func commitRejection(t *testing.T, key, table string) {
   PERFORM nextval('commit_seen');
   RAISE EXCEPTION 'reject commit';
  END $$;
- CREATE CONSTRAINT TRIGGER refuse AFTER INSERT ON %s
- DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_commit()`, table))
+ CREATE CONSTRAINT TRIGGER refuse AFTER %s ON %s
+ DEFERRABLE INITIALLY DEFERRED FOR EACH ROW %s EXECUTE FUNCTION reject_commit()`, event, table, condition))
 	before := f.snapshot()
 	f.submit(key, batchJSON, 500)
 	var fired bool
 	require.NoError(t, f.db.QueryRow(f.ctx, "SELECT is_called FROM commit_seen").Scan(&fired))
-	require.True(t, fired)
+	require.True(t, fired, "deferred rejection did not run at COMMIT")
 	require.Equal(t, before, f.snapshot(), "failed commit published a prefix")
 	f.exec("DROP TRIGGER refuse ON " + table)
 	ids := f.submit(key, batchJSON, 201)
 	f.checkBatch(ids)
+	if key != "" {
+		f.checkReceipt(key, ids)
+		f.replay(key, batchJSON, ids)
+	}
+}
+
+// Inspect the committed receipt before sending any retry to the API.
+func (f *importFixture) checkReceipt(key string, ids []int64) {
+	f.t.Helper()
+	f.countReceipts(1)
+	var saved []int64
+	require.NoError(f.t, f.db.QueryRow(f.ctx, `SELECT ad_ids FROM import_receipts
+ WHERE owner_id=$1 AND key_hash=sha256($2::bytea)`, batchOwner, []byte(key)).Scan(&saved))
+	require.Equal(f.t, ids, saved, "stored receipt IDs must match the committed ads in order")
+}
+
+func (f *importFixture) replay(key, body string, ids []int64) {
+	f.t.Helper()
+	original := f.snapshot()
+	require.Equal(f.t, ids, f.submit(key, body, 201))
+	require.Equal(f.t, original, f.snapshot(), "replay must leave ads and receipts unchanged")
+}
+
+func (f *importFixture) countReceipts(want int) {
+	f.t.Helper()
+	var n, valid int
+	require.NoError(f.t, f.db.QueryRow(f.ctx, `SELECT count(*),count(*) FILTER(WHERE result_hash=import_result_v1(owner_id,key_hash,request_hash,item_count,completed_at,ad_ids)) FROM import_receipts`).Scan(&n, &valid))
+	require.Equal(f.t, want, n)
+	require.Equal(f.t, n, valid)
+}
+
+func testMissingMigration(t *testing.T) {
+	f := preMigration(t)
+	before := f.snapshot()
+	f.submit("pending", batchJSON, 500)
+	require.Equal(t, before, f.snapshot())
+	f.checkBatch(f.submit("", batchJSON, 201))
+	saved := f.snapshot()
+	f.exec(f.migration())
+	require.Equal(t, saved, f.snapshot())
+	f.migrated = true
+	ids := f.submit("pending", batchJSON, 201)
+	original := f.snapshot()
+	_, err := f.db.Exec(f.ctx, f.migration())
+	require.ErrorContains(t, err, "42P07")
+	require.Equal(t, original, f.snapshot())
+	f.replay("pending", batchJSON, ids)
+}
+
+func testKeyedImport(t *testing.T) {
+	f := setupImport(t)
+	before := f.snapshot()
+	for _, bad := range []string{`{"ads":{}}`, "[]", `{"ads":[],"AdS":[]}`, `{"ads":[{},{"title":"\u0000"}]}`} {
+		f.submit("batch", bad, 400)
+	}
+	resultIDs(t, postBatch(f.ctx, f.router, "bad", "batch", "null"), 400)
+	require.Equal(t, before, f.snapshot())
+	f.exec("ALTER TABLE ads ADD CONSTRAINT reject_desk CHECK(title <> 'desk')")
+	f.submit("batch", batchJSON, 500)
+	require.Equal(t, before, f.snapshot())
+	f.exec("ALTER TABLE ads DROP CONSTRAINT reject_desk")
+	ids := f.submit("batch", batchJSON, 201)
+	f.checkBatch(ids)
+	f.countReceipts(1)
+	saved := f.snapshot()
+	other := f.db.Config().Copy()
+	other.RuntimeParams["timezone"] = "Asia/Tokyo"
+	replay := postBatch(f.ctx, Config{}.router(f.pool(other)), "{AAAAAAAA000000000000000000000001}", "batch", `{"ads":[{"price_cents":9007199254740993,"Title":"bike","photo_url":"photo"},{"title":"desk","price_cents":-1,"photo_url":""}]}`)
+	require.Equal(t, ids, resultIDs(t, replay, 201))
+	for _, changed := range []string{"null", `{"ads":[{}]}`, strings.Replace(batchJSON, "bike", "hike", 1), strings.Replace(batchJSON, "photo\"", "other\"", 1), strings.Replace(batchJSON, "993", "992", 1), `{"ads":[{"title":"desk","price_cents":-1},{"title":"bike","price_cents":9007199254740993,"photo_url":"photo"}]}`} {
+		f.submit("batch", changed, 409)
+	}
+	require.Equal(t, saved, f.snapshot())
+	empty := f.submit("empty", "null", 201)
+	require.Empty(t, empty)
+	f.replay("empty", `{"ads":[]}`, empty)
+	f.submit("empty", batchJSON, 409)
+	zero := f.submit("zero", `{"ads":[null]}`, 201)
+	require.Len(t, zero, 1)
+	f.replay("zero", `{"ads":[{}]}`, zero)
+	single := f.submit("duplicate", `{"ads":[{"title":"bike","Title":null}]}`, 201)
+	require.Len(t, single, 1)
+	rows := f.rows()
+	require.Len(t, rows, 4)
+	require.Equal(t, persistedAd{single[0], "bike", 0, "", batchOwner}, rows[3])
+	f.countReceipts(4)
+	singleState := f.snapshot()
+	f.replay("duplicate", `{"ads":[{"title":"bike"}]}`, single)
+	f.submit("duplicate", `{"ads":[{"title":"bike","Title":"desk"}]}`, 409)
+	require.Equal(t, singleState, f.snapshot())
+	require.NotEqual(t, ids, resultIDs(t, postBatch(f.ctx, f.router, otherOwner, "batch", batchJSON), 201))
+	f.countReceipts(5)
+	r := httptest.NewRequestWithContext(f.ctx, "DELETE", fmt.Sprintf("/ads/%d", ids[0]), nil)
+	r.Header.Set("Authorization", batchOwner)
+	w := httptest.NewRecorder()
+	f.router.ServeHTTP(w, r)
+	require.Equal(t, 204, w.Code)
+	f.replay("batch", batchJSON, ids)
+}
+
+func testReceiptCleanup(t *testing.T) {
+	f := setupImport(t)
+	for _, key := range []string{"expired", "current", "buffer", "locked", "changed", "broken", "empty"} {
+		body := batchJSON
+		if key == "empty" {
+			body = "{}"
+		}
+		f.submit(key, body, 201)
+	}
+	f.exec(`UPDATE import_receipts SET completed_at=now()-CASE key_hash
+ WHEN sha256('current'::bytea) THEN interval '6 days'
+ WHEN sha256('buffer'::bytea) THEN interval '180 hours'
+ ELSE interval '9 days' END`)
+	f.exec(`UPDATE import_receipts SET result_hash=import_result_v1(owner_id,key_hash,request_hash,item_count,completed_at,ad_ids)
+ WHERE key_hash<>sha256('changed'::bytea)`)
+	f.exec(`UPDATE import_receipts SET ad_ids='[1,9223372036854775808]' WHERE key_hash=sha256('broken'::bytea)`)
+	f.exec(`INSERT INTO import_receipts(owner_id,key_hash,request_hash,item_count) VALUES($1,sha256('pending'::bytea),sha256('x'::bytea),0)`, batchOwner)
+	tx := f.hold(`SELECT * FROM import_receipts WHERE key_hash=sha256('locked'::bytea) FOR UPDATE`)
+	maintenance, err := os.ReadFile("dao/postgres/expire_receipts.sql")
+	require.NoError(t, err)
+	c, err := pgx.ConnectConfig(f.ctx, f.db.Config().Copy())
+	require.NoError(t, err)
+	defer c.Close(f.ctx)
+	tag, err := c.Exec(f.ctx, string(maintenance))
+	require.NoError(t, err)
+	require.Equal(t, int64(2), tag.RowsAffected())
+
+	// Keep the same row locked across runs. A full page must leave one
+	// eligible receipt for the next maintenance call.
+	tag, err = c.Exec(f.ctx, `WITH expired AS (
+ SELECT owner_id, sha256(('old-' || n)::bytea) AS digest, request_hash,
+        item_count, now()-interval '9 days' AS completed, ad_ids
+ FROM import_receipts CROSS JOIN generate_series(1,501) AS n
+ WHERE key_hash=sha256('current'::bytea)
+)
+INSERT INTO import_receipts(owner_id,key_hash,request_hash,item_count,completed_at,ad_ids,result_hash)
+SELECT owner_id,digest,request_hash,item_count,completed,ad_ids,
+       import_result_v1(owner_id,digest,request_hash,item_count,completed,ad_ids)
+FROM expired`)
+	require.NoError(t, err)
+	require.Equal(t, int64(501), tag.RowsAffected())
+	for _, want := range []int64{500, 1} {
+		tag, err := c.Exec(f.ctx, string(maintenance))
+		require.NoError(t, err)
+		require.Equal(t, want, tag.RowsAffected())
+	}
+	require.NoError(t, tx.Rollback(f.ctx))
+	for _, k := range []string{"expired", "empty", "current", "buffer", "locked", "changed", "broken", "pending"} {
+		var present bool
+		require.NoError(t, f.db.QueryRow(f.ctx, `SELECT EXISTS(SELECT FROM import_receipts WHERE key_hash=sha256($1::bytea))`, []byte(k)).Scan(&present))
+		require.Equal(t, k != "expired" && k != "empty", present, k)
+	}
+	before := f.snapshot()
+	for _, key := range []string{"changed", "broken", "pending"} {
+		f.submit(key, batchJSON, 500)
+	}
+	require.Equal(t, before, f.snapshot())
+}
+
+func TestImportReceiptBindingPostgres(t *testing.T) {
+	f := setupImport(t)
+	ids := f.submit("a", batchJSON, 201)
+	sibling := f.submit("b", batchJSON, 201)
+	other := resultIDs(t, postBatch(f.ctx, f.router, otherOwner, "a", batchJSON), 201)
+	require.NotEqual(t, ids, sibling)
+	require.NotEqual(t, ids, other)
+	f.replay("b", batchJSON, sibling)
+	require.Equal(t, other, resultIDs(t, postBatch(f.ctx, f.router, otherOwner, "a", batchJSON), 201))
+	f.exec("CREATE TEMP TABLE pristine AS TABLE import_receipts")
+	for _, change := range []string{
+		"request_hash=set_byte(request_hash,0,get_byte(request_hash,0)#1)",
+		"item_count=1",
+		"completed_at=completed_at-interval '1 minute'",
+		"ad_ids=jsonb_build_array(ad_ids->1,ad_ids->0)",
+		"ad_ids=(SELECT ad_ids FROM pristine WHERE owner_id=$1 AND key_hash=sha256('b'::bytea))",
+		// Copy the stored result, including its timestamp. The only
+		// difference from the source must be the key or the owner.
+		"(ad_ids,completed_at,result_hash)=(SELECT ad_ids,completed_at,result_hash FROM pristine WHERE owner_id=$1 AND key_hash=sha256('b'::bytea))",
+		"(ad_ids,completed_at,result_hash)=(SELECT ad_ids,completed_at,result_hash FROM pristine WHERE owner_id<>$1 AND key_hash=sha256('a'::bytea))",
+		"ad_ids=NULL,completed_at=NULL,result_hash=NULL",
+	} {
+		f.exec("UPDATE import_receipts SET "+change+" WHERE owner_id=$1 AND key_hash=sha256('a'::bytea)", batchOwner)
+		damaged := f.snapshot()
+		f.submit("a", batchJSON, 500)
+		f.submit("a", "{}", 500)
+		require.Equal(t, damaged, f.snapshot(), change)
+		f.exec("TRUNCATE import_receipts; INSERT INTO import_receipts TABLE pristine")
+		f.replay("a", batchJSON, ids)
+		f.submit("a", "{}", 409)
+	}
 }
