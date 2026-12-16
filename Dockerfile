@@ -2,7 +2,7 @@ FROM golang:1.26.12-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e706
 WORKDIR /src
 ENV GOTOOLCHAIN=local CGO_ENABLED=0
 COPY go.mod go.sum ./
-RUN test "$(go env GOVERSION)" = go1.26.12 && go mod download && go mod verify
+RUN go mod download && go mod verify
 COPY . .
 
 FROM source AS build-ads
@@ -11,8 +11,7 @@ RUN go build -mod=readonly -trimpath -o /service ./ads/internal/cmd/ads-api
 FROM source AS build-users
 RUN go build -mod=readonly -trimpath -o /service ./users/internal/cmd/users-api
 
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime
-RUN apk upgrade --no-cache || (sleep 3 && apk upgrade --no-cache)
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS runtime
 USER 65532:65532
 ENTRYPOINT ["/service"]
 
