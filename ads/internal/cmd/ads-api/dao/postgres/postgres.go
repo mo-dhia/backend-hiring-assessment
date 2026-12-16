@@ -36,6 +36,11 @@ func New(ctx context.Context, dsn string) (*DAO, error) {
 		return nil, fmt.Errorf("unable to open database: %w", err)
 	}
 
+	return NewWithDB(ctx, db)
+}
+
+// NewWithDB configures and takes ownership of a PostgreSQL pool.
+func NewWithDB(ctx context.Context, db *sql.DB) (*DAO, error) {
 	db.SetMaxOpenConns(10)
 	db.SetMaxIdleConns(5)
 	db.SetConnMaxLifetime(time.Hour)

@@ -41,6 +41,19 @@ def check(doc):
     head = paths["/ads/{adID}"]["head"]["responses"]
     if set(head) != {"200", "400", "404", "500"} or any("content" in r for r in head.values()):
         raise ValueError("invalid HEAD responses")
+    manual = paths["/ads"]["post"]["responses"]
+    if set(manual) != {"201", "400", "401", "408", "413", "429", "500", "503"}:
+        raise ValueError("incomplete manual creation responses")
+    for status, response in manual.items():
+        if status != "201" and "content" in response:
+            raise ValueError("unexpected manual error body")
+        headers = response.get("headers", {})
+        if status in {"429", "503"}:
+            delay = headers["Retry-After"]
+            if not delay["required"] or delay["schema"] != {"type": "integer", "format": "int64", "minimum": 1}:
+                raise ValueError("invalid manual delay")
+        elif "Retry-After" in headers:
+            raise ValueError("unexpected manual retry advice")
     bulk = paths["/ads/import"]["post"]
     responses = bulk["responses"]
     if set(responses) != {"201", "400", "401", "408", "409", "413", "500", "503"}:

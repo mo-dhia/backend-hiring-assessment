@@ -22,7 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func (f *importFixture) hold(sql string) pgx.Tx {
+func (f *importFixture) hold(sql string, args ...any) pgx.Tx {
 	f.t.Helper()
 	tx, err := f.db.Begin(f.ctx)
 	require.NoError(f.t, err)
@@ -31,7 +31,7 @@ func (f *importFixture) hold(sql string) pgx.Tx {
 		defer cancel()
 		_ = tx.Rollback(ctx)
 	})
-	_, err = tx.Exec(f.ctx, sql)
+	_, err = tx.Exec(f.ctx, sql, args...)
 	require.NoError(f.t, err)
 	return tx
 }
@@ -57,7 +57,7 @@ type batchCall struct {
 func (f *importFixture) start(h http.Handler, key, body string, budget time.Duration) *batchCall {
 	ctx, cancel := context.WithTimeout(f.ctx, budget)
 	call := &batchCall{cancel: cancel, done: make(chan struct{})}
-	go func() { defer close(call.done); call.response = postBatch(ctx, h, batchOwner, key, body) }()
+	go func() { defer close(call.done); call.response = postBatch(ctx, h, f.owner, key, body) }()
 	f.t.Cleanup(func() { cancel(); call.wait(f.t) })
 	return call
 }
@@ -67,7 +67,7 @@ func (c *batchCall) wait(t *testing.T) *httptest.ResponseRecorder {
 	case <-c.done:
 		return c.response
 	case <-time.After(3 * time.Second):
-		t.Fatal("import did not finish")
+		t.Fatal("request did not finish")
 		return nil
 	}
 }
@@ -187,7 +187,7 @@ func (f *importFixture) recoverWrites(h http.Handler, blocker pgx.Tx, key string
 }
 
 func TestManualDuringImportPostgres(t *testing.T) {
-	f := setupImport(t)
+	f := setupManual(t)
 	// Observe the handlers returning, since closing a client socket alone
 	// does not guarantee its upload permit has been released.
 	finished := make(chan struct{}, 8)
@@ -219,7 +219,7 @@ func TestManualDuringImportPostgres(t *testing.T) {
 			if i%2 == 1 {
 				body = "Transfer-Encoding: chunked\r\n\r\n2a\r\n{"
 			}
-			_, err = fmt.Fprintf(c, "POST /ads/import?stall HTTP/1.1\r\nHost: localhost\r\nAuthorization: %s\r\nExpect: 100-continue\r\n%s", batchOwner, body)
+			_, err = fmt.Fprintf(c, "POST /ads/import?stall HTTP/1.1\r\nHost: localhost\r\nAuthorization: %s\r\nExpect: 100-continue\r\n%s", f.owner, body)
 			require.NoError(t, err)
 			interim, err := http.ReadResponse(bufio.NewReader(c), nil)
 			require.NoError(t, err)
@@ -244,7 +244,7 @@ func TestManualDuringImportPostgres(t *testing.T) {
 	fill(func() {
 		excess(t, s)
 		r := httptest.NewRequestWithContext(f.ctx, "POST", "/ads", strings.NewReader(`{"title":"manual","price_cents":12,"photo_url":""}`))
-		r.Header.Set("Authorization", batchOwner)
+		r.Header.Set("Authorization", f.owner)
 		w := httptest.NewRecorder()
 		f.router.ServeHTTP(w, r)
 		require.Equal(t, 201, w.Code)
@@ -260,8 +260,8 @@ func TestManualDuringImportPostgres(t *testing.T) {
 	batch := f.recoverWrites(f.router, blocker, "")
 	require.Len(t, batch, 2)
 	require.Equal(t, append(saved,
-		persistedAd{batch[0], "bike", 9007199254740993, "photo", batchOwner},
-		persistedAd{batch[1], "desk", -1, "", batchOwner}), f.rows())
+		persistedAd{batch[0], "bike", 9007199254740993, "photo", f.owner},
+		persistedAd{batch[1], "desk", -1, "", f.owner}), f.rows())
 }
 
 type queryTrace struct {
