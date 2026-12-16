@@ -24,7 +24,8 @@ lists the request and response formats.
 
 **Already running the sample?** Follow the [database upgrade steps](ads/README.md#upgrading-an-existing-compose-database)
 before starting a new build. Existing databases need migration 003 for
-safe import retries. Taking the stack down can detach your data volume.
+safe import retries and 004 to store manual publication history. Taking
+the stack down can detach your data volume.
 
 For a fresh start, use a clean checkout on an isolated host. The sample
 trusts caller-supplied user IDs and uses local database credentials.

@@ -254,20 +254,85 @@ Never capture a replacement ID to bypass a mismatch.
 After verifying the backup, run these commands from the same shell.
 The [upgrade script](upgrade.py) checks the running database, table
 layout and version before recreating the container. It refuses a
-downgrade and checks the original volume again before applying 003 in
-one transaction. Use `migrate` only on a database that still needs 003.
+downgrade and verifies the original volume and running image. Apply only
+missing migrations, in order. Each runs in its own transaction. Use
+`migrate` for 003 and `quota` for [004](internal/cmd/ads-api/dao/postgres/migrations/004_manual_publications.sql).
+The latter requires the import receipt schema and a valid cleanup index.
+If a rebuild was interrupted, keep writers stopped until the database
+operator repairs the index and verifies the original data. Never apply
+the fresh setup script directly to a populated volume.
 
 ```sh
 set -eu
 python3 ads/upgrade.py recreate "$volume"
-python3 ads/upgrade.py migrate "$volume"
 docker compose exec -T ads-database psql -X -U ads -d ads \
-  -c 'SELECT count(*), max(id) FROM ads' -c '\d import_receipts'
+  -c "SELECT to_regclass('public.import_receipts'), to_regclass('public.manual_publications')"
 ```
 
-Compare those results with the original data. Start the APIs with
-`docker compose up -d --build --wait` only after the checks pass.
-Keep outside writers blocked until the replay and read checks above pass.
+If the database predates 003 and has no receipt table, run this first.
+
+```sh
+python3 ads/upgrade.py migrate "$volume"
+```
+
+If 003 is installed and 004 is still missing, run this next. Stop if
+the tables disagree with your migration history.
+
+```sh
+python3 ads/upgrade.py quota "$volume"
+```
+
+Verify the upgraded database, including any previously installed tables.
+
+```sh
+docker compose exec -T ads-database psql -X -U ads -d ads \
+  -c 'SELECT count(*), max(id) FROM ads' -c '\d import_receipts' \
+  -c '\d manual_publications' -c 'SELECT opens_at FROM manual_quota_start'
+```
+
+Compare rows, receipt data, sequences and indexes against your records.
+Keep traffic off if any check fails. The health endpoint does not check
+the schema.
+
+### Manual publication history
+
+Migration 004 prepares storage only. This build **does not enforce** a
+limit or record manual posts. Do not deploy it as a quota release or
+let older writers run during the waiting period.
+
+Once a build that enforces the limit is installed and the database checks
+pass, start the APIs with `docker compose up -d --build --wait`. Keep
+outside writers blocked until read and import replay checks pass and you
+have verified that manual posting respects the opening time.
+
+Older rows cannot reliably distinguish imports from manual posts or
+account for ads that have been deleted. Before upgrading, stop all
+writers, drain outstanding work, resolve uncertain commits and verify
+the database clock. The `quota` command sets `opens_at` 24 elapsed hours
+ahead, even on a volume that still looks new. Check this time before
+restarting. Do not shorten the wait or reapply the migration.
+
+On first startup the stock sample can open immediately. Initialization
+checks for the 100 original seed IDs with historical timestamps, the
+expected sequence state and no receipts. Deletes do not rewind the
+sequence. A reset sequence or incomplete restore makes this evidence
+unreliable. Keep writes closed and recover from a consistent backup
+if the history is uncertain.
+
+Back up ads, publication events, the opening time and import receipts
+together. Deleting an ad leaves its publication record intact. Agree
+on retention and erasure with the data owner. After verifying the clock
+and resolving pending writes, an operator can run this from the repository
+root with `DATABASE_URL` set to the intended maintenance database.
+
+```sh
+psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f ads/internal/cmd/ads-api/dao/postgres/expire_manual_publications.sql
+```
+
+Each run removes at most 500 unlocked publication records strictly older
+than 48 elapsed hours, leaving an extra day beyond the quota window.
+Check the affected count before repeating. There is no automatic cleanup.
+Stop cleanup if the clock, restore point or publication data is suspect.
 
 ## Deleting an ad
 
@@ -412,16 +477,19 @@ go test -race -shuffle=on -count=1 ./...
 go vet ./...
 ```
 
-To repeat the [lookup](internal/cmd/ads-api/get_ad_integration_test.go) and
+To run the database tests, including [lookup](internal/cmd/ads-api/get_ad_integration_test.go) and
 [write and cancellation](internal/cmd/ads-api/delete_ad_integration_test.go)
-scenarios with the variable still set, run
+scenarios, keep the variable set and run
 
 ```sh
-go test -v -count=10 -shuffle=on -run 'Postgres$' ./ads/internal/cmd/ads-api
+go test -v -count=1 -shuffle=on -run 'Postgres$' ./ads/internal/cmd/ads-api/...
 ```
+
+For ten shuffled repetitions, replace `-count=1` with `-count=10`.
 
 | Scenario | What the test verifies |
 | --- | --- |
+| Manual publication storage | The [store tests](internal/cmd/ads-api/dao/postgres/manual_integration_test.go) check upgrade timing, lock waits, clock changes, transaction rollback and bounded cleanup. |
 | Lookup | IDs 1 and 4294967297 have the same low 32 bits. Each must return its own ad and seller even with a row at ID 0. A missing row and an unavailable table produce different statuses without contacting identity. |
 | Rejection and retry | The stored rows remain unchanged after denied requests. Deletion removes only the requested ad. |
 | Concurrent deletes | Two database sessions wait on the same row. With the same owner, only one delete succeeds. After a transfer, both former-owner requests return 404 and the new owner keeps the ad. |

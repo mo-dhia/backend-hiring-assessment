@@ -3,6 +3,7 @@ package mock
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/mock"
 	adsdao "github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao"
@@ -86,4 +87,14 @@ func (m *Mock) ReserveImport(ctx context.Context, batch adsdao.ImportBatch) ([]d
 
 func (m *Mock) CompleteImport(ctx context.Context, batch adsdao.ImportBatch, ids []domain.AdID) error {
 	return m.Called(ctx, batch, ids).Error(0)
+}
+
+func (m *Mock) CheckManualQuota(ctx context.Context, owner domain.UserID) (adsdao.ManualQuota, error) {
+	args := m.Called(ctx, owner)
+	q, _ := args.Get(0).(adsdao.ManualQuota)
+	return q, args.Error(1)
+}
+
+func (m *Mock) RecordManualPublication(ctx context.Context, id domain.AdID, owner domain.UserID, checkedAt time.Time) error {
+	return m.Called(ctx, id, owner, checkedAt).Error(0)
 }

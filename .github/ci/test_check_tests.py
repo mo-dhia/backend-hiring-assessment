@@ -101,6 +101,8 @@ CONTRACTS = {
         "TestDeleteAdByID": (),
         "TestTransaction": ("preserves_the_commit_lock_error",),
         "TestImportReceipt": (),
+        "TestManualQuotaStore": (),
+        "TestManualQuotaStorePostgres": ("cutover", "window", "transaction", "lock_timeout", "retention"),
     },
     API + "/usecase": {
         "TestGetAdByID": (),

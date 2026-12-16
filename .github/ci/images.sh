@@ -117,3 +117,8 @@ grep -Fxq 'Detected and removed leftover smoke image tags.' "$tmp/smoke.log"
 # Neither scenario alone covers the other installation path.
 grep -Fxq 'Delayed database initialization: verified failed TCP probe while socket was ready.' "$tmp/smoke.log"
 grep -Fxq 'Recreated on the original volume, applied 003 once and verified replay.' "$tmp/smoke.log"
+grep -Fxq 'Verified fresh manual publication schema and immediate opening.' "$tmp/smoke.log"
+grep -Fxq 'Verified upgrade pause on seed data and rollback of incomplete 004.' "$tmp/smoke.log"
+grep -Fxq 'Verified 004 and persistent manual posting pause after database restart.' "$tmp/smoke.log"
+grep -Fxq 'Refused quota upgrade with invalid receipt index.' "$tmp/smoke.log"
+grep -Fxq 'Refused quota upgrade with set-returning receipt checksum.' "$tmp/smoke.log"
