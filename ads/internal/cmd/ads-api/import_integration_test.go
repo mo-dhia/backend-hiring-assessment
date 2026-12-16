@@ -27,6 +27,7 @@ const (
 )
 
 type importFixture struct {
+	owner    string
 	migrated bool
 	t        *testing.T
 	ctx      context.Context
@@ -39,7 +40,7 @@ func preMigration(t *testing.T) *importFixture {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	t.Cleanup(cancel)
 	store, conn := newDeleteTestStore(t, ctx, deleteTestConfig(t))
-	f := &importFixture{false, t, ctx, conn, Config{}.router(store)}
+	f := &importFixture{owner: batchOwner, t: t, ctx: ctx, db: conn, router: Config{}.router(store)}
 	f.exec("ALTER SEQUENCE ads_id_seq RESTART WITH 9007199254740993")
 	return f
 }
@@ -123,7 +124,7 @@ func resultIDs(t *testing.T, w *httptest.ResponseRecorder, status int) []int64 {
 
 func (f *importFixture) submit(key, body string, status int) []int64 {
 	f.t.Helper()
-	return resultIDs(f.t, postBatch(f.ctx, f.router, batchOwner, key, body), status)
+	return resultIDs(f.t, postBatch(f.ctx, f.router, f.owner, key, body), status)
 }
 
 type persistedAd struct {
@@ -148,8 +149,8 @@ func (f *importFixture) checkBatch(ids []int64) {
 	require.GreaterOrEqual(f.t, ids[0], firstGenerated)
 	require.Greater(f.t, ids[1], ids[0])
 	require.Equal(f.t, []persistedAd{
-		{ids[0], "bike", 9007199254740993, "photo", batchOwner},
-		{ids[1], "desk", -1, "", batchOwner},
+		{ids[0], "bike", 9007199254740993, "photo", f.owner},
+		{ids[1], "desk", -1, "", f.owner},
 	}, f.rows())
 }
 
@@ -185,8 +186,8 @@ func TestImportAdsPostgres(t *testing.T) {
 	t.Run("maintenance", testReceiptCleanup)
 	t.Run("retry_window", testRetryWindow)
 	t.Run("manual", func(t *testing.T) {
-		f := setupImport(t)
-		for _, owner := range []string{"invalid", batchOwner} {
+		f := setupManual(t)
+		for _, owner := range []string{"invalid", f.owner} {
 			req := httptest.NewRequestWithContext(f.ctx, "POST", "/ads", strings.NewReader(`{"title":"one","price_cents":-9223372036854775808,"photo_url":"p"}`))
 			req.Header.Set("Authorization", owner)
 			w := httptest.NewRecorder()
@@ -286,7 +287,7 @@ func (f *importFixture) checkReceipt(key string, ids []int64) {
 	f.countReceipts(1)
 	var saved []int64
 	require.NoError(f.t, f.db.QueryRow(f.ctx, `SELECT ad_ids FROM import_receipts
- WHERE owner_id=$1 AND key_hash=sha256($2::bytea)`, batchOwner, []byte(key)).Scan(&saved))
+ WHERE owner_id=$1 AND key_hash=sha256($2::bytea)`, f.owner, []byte(key)).Scan(&saved))
 	require.Equal(f.t, ids, saved, "stored receipt IDs must match the committed ads in order")
 }
 

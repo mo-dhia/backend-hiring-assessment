@@ -7,7 +7,7 @@ info:
     Send GET, HEAD and DELETE without a request body. On HTTP/1 the server
     closes the connection after replying if it leaves a body unread.
     This includes writes rejected before the upload finishes.
-  version: "1.5.0"
+  version: "1.6.0"
 
 servers:
   - url: http://localhost:8080
@@ -74,7 +74,16 @@ paths:
         Supply the owner's UUID in Authorization. Send one JSON object, up to
         1 MiB including whitespace, within 10 seconds. All three fields are
         required. Empty strings and zero are valid. Null and embedded NUL
-        characters are invalid. Idempotency-Key has no effect on this route.
+        characters are invalid. Omit Idempotency-Key and disable automatic
+        retries. The server ignores that key on this route.
+
+        Each owner can publish five manual ads per rolling 24 hours across
+        all servers sharing a database. A committed ad counts from the
+        database publication timestamp recorded just before commit, even
+        if deleted or the reply is lost. Imports are independent. Upload
+        and storage share a 10-second deadline. Earlier deadlines win.
+        Error bodies are empty. A 500 or lost response can mean the ad
+        was published. Check the outcome before sending it again.
       tags: [ads]
       security:
         - userID: []
@@ -99,8 +108,30 @@ paths:
           description: The upload did not finish in time.
         "413":
           description: The request body exceeds 1 MiB.
+        "429":
+          description: Five manual ads already count for this owner. Keep the draft and wait.
+          headers:
+            Retry-After:
+              required: true
+              description: Seconds until a slot can open, rounded up. Another request may take it.
+              schema:
+                type: integer
+                format: int64
+                minimum: 1
+              example: 720
         "500":
-          description: Unexpected server error.
+          description: Storage or clock failure. A commit may have succeeded.
+        "503":
+          description: Manual posting is paused, capacity is full, a lock was unavailable or the pre-commit deadline expired.
+          headers:
+            Retry-After:
+              required: true
+              description: One second for transient failures or the remaining upgrade pause rounded up in seconds.
+              schema:
+                type: integer
+                format: int64
+                minimum: 1
+              example: 1
 
   /ads/import:
     post:
@@ -120,6 +151,7 @@ paths:
         is invalid. Use each field once, as spelled below.
         The decoder also matches names without regard to case.
 
+        Imports neither check nor consume the manual publication allowance.
         Send one ads array of at most 500 items. The API saves the whole batch
         in one transaction. Upload and storage share a 10-second deadline.
         At most eight uploads and two database operations can run concurrently

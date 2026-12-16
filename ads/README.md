@@ -1,6 +1,6 @@
 # Ads API
 
-[Look up an ad](#looking-up-an-ad) · [Import ads](#importing-ads) ·
+[Look up an ad](#looking-up-an-ad) · [Post an ad](#creating-an-ad) · [Import ads](#importing-ads) ·
 [Delete an ad](#deleting-an-ad) · [Run tests](#run-the-tests) ·
 [OpenAPI reference](internal/cmd/ads-api/specs/openapi.yaml)
 
@@ -74,18 +74,70 @@ API is running, use `GET /health`. It skips both lookups.
 
 ## Creating an ad
 
+You can publish **five manual ads per owner in a rolling 24 hours**.
 Send one JSON object to `POST /ads` with the owner's UUID in `Authorization`.
-Include `title`, `price_cents` and `photo_url`. An empty string or zero is
-valid. Omitting a field or sending `null` now returns `400`. See the
-[creation example](../README.md#api). Each successful request creates a
-new ad, even if you send an `Idempotency-Key`.
+Include `title`, `price_cents` and `photo_url`. Empty strings and zero
+are valid. See the [creation example](../README.md#api).
 
-Both POST routes now accept one JSON document up to 1 MiB, including
-whitespace. The API rejects extra JSON values and NUL characters in text
-with `400`. Uploads that stall past 10 seconds get `408`. A body over the
-limit gets `413`. Neither error writes an ad.
+A `201` response such as `{"id":101}` confirms a new publication. Each
+successful submission counts, including identical requests. Deleting an ad
+does not give the slot back. Omit `Idempotency-Key` and disable automatic
+retries for manual posts. The server ignores that key on this route, and
+some clients may treat it as permission to resend the request.
+
+All spellings of the same UUID share one limit across servers using the
+same database. The sample trusts the `Authorization` header, so another
+caller could use your allowance.
+
+### When can I post again?
+
+If five ads count, the next request returns `429`. For example, with
+`Retry-After: 720`, wait at least 12 minutes and keep the draft. Another
+request may take the next slot. A temporary `503` also includes a delay.
+These responses have empty bodies and create no ad.
+
+| Status | What to do |
+| --- | --- |
+| `401` | Supply a nonblank owner header. |
+| `400` | Check the UUID and body. Include all three fields. Remove unknown fields, nulls, embedded NULs and trailing JSON. |
+| `408` | The upload stalled. Resend the entire document. |
+| `413` | Reduce the body to 1 MiB or less including whitespace. |
+| `429` | Wait for a publication to leave the rolling window. |
+| `503` | Wait one second for capacity, a lock or a pre-commit timeout. During an upgrade, wait for the remaining pause instead. Use the header in both cases. |
+| `500` or lost reply | Check the owner's ads and reconcile with support before resending. The transaction may have committed. A retry can create a duplicate and consume another slot. |
+
+When checking your listings after a lost reply, use the lowercase, hyphenated
+UUID for `user_id`. The list filter compares the text exactly. A missing
+listing alone cannot prove the request failed.
+
+Only `429` and `503` include `Retry-After`. The delay is in whole seconds,
+rounded up. A clock correction can extend it past 24 hours. Both POST
+routes limit the upload to 1 MiB and share a ten-second budget between
+upload and storage per request. An earlier caller deadline wins. On the
+manual route the API validates a completed upload before checking capacity.
+An upgrade pause takes precedence over an owner's remaining delay.
+A confirmed storage failure, such as a missing quota table, still returns
+`500` without retry advice if the caller's deadline expires at the same time.
+
+### How the window works
+
+Only committed manual posts count. PostgreSQL records publication time
+after inserting the ad and before committing both rows. At noon UTC an
+event from exactly noon UTC the previous day has expired. Later events
+count, including any future stamps after a clock correction. The ad's
+`created_at` is the transaction start, which can precede a lock wait.
+Neither that field nor response delivery determines the quota.
+
+A slow commit shortens the time an ad counts after it becomes visible.
+For example, a two-minute commit delay could let six ads become visible
+within 24 hours of the first commit. Before rollout, Product must accept
+the recorded timestamp, deletion rule and upgrade pause in writing. If
+the limit must start from committed visibility, hold the rollout.
 
 ## Importing ads
+
+Imports never check or consume the manual allowance. They can still run
+when an owner has used all five slots or manual posting is paused.
 
 Send one JSON object to `POST /ads/import` with `Content-Type: application/json`.
 The handler attempts to decode JSON even if that header is missing or different.
@@ -151,8 +203,8 @@ Never recycle a key. The server does not retry imports for you.
 Before reading the body, the API checks the owner header, available
 capacity, the key and the declared size, in that order.
 
-Each process accepts eight simultaneous import uploads and reserves at
-most two of its ten database connections for imports. Extra requests get
+Each process accepts eight simultaneous import uploads and admits at
+most two import handlers to storage at once. Extra requests get
 `503` immediately, even for an empty or malformed body. A request may
 also get `503` if both slots fill while it uploads. A slow sender can tie
 up an upload slot for ten seconds. Manual creation uses neither limit.
@@ -232,8 +284,11 @@ alone never runs initialization scripts on existing data.
 These steps assume the stock PostgreSQL 16 sample and exclusive access to
 its Docker daemon and project. Use Python 3, recent Docker Compose v2 and
 the same checkout location, project name and Docker context throughout.
-Stop all writers and disable restarts. Keep the original database running.
-Confirm the expected ads and volume against your own records first.
+Block incoming writes, including queued work. Drain all writers, disable
+restarts, resolve uncertain commits and verify the database clock. Keep
+the original database running. Confirm the expected ads and volume
+against your own records first. Plan for an API interruption during the
+upgrade, followed by 24 hours without manual posting.
 
 ```sh
 set -eu
@@ -254,20 +309,117 @@ Never capture a replacement ID to bypass a mismatch.
 After verifying the backup, run these commands from the same shell.
 The [upgrade script](upgrade.py) checks the running database, table
 layout and version before recreating the container. It refuses a
-downgrade and checks the original volume again before applying 003 in
-one transaction. Use `migrate` only on a database that still needs 003.
+downgrade and verifies the original volume and running image. Apply only
+missing migrations, in order. Each runs in its own transaction. Use
+`migrate` for 003 and `quota` for [004](internal/cmd/ads-api/dao/postgres/migrations/004_manual_publications.sql).
+The latter requires the import receipt schema and a valid cleanup index.
+If a rebuild was interrupted, keep writers stopped until the database
+operator repairs the index and verifies the original data. Never apply
+the fresh setup script directly to a populated volume.
 
 ```sh
 set -eu
 python3 ads/upgrade.py recreate "$volume"
-python3 ads/upgrade.py migrate "$volume"
 docker compose exec -T ads-database psql -X -U ads -d ads \
-  -c 'SELECT count(*), max(id) FROM ads' -c '\d import_receipts'
+  -c "SELECT to_regclass('public.import_receipts'), to_regclass('public.manual_publications')"
 ```
 
-Compare those results with the original data. Start the APIs with
-`docker compose up -d --build --wait` only after the checks pass.
-Keep outside writers blocked until the replay and read checks above pass.
+If the database predates 003 and has no receipt table, run this first.
+
+```sh
+python3 ads/upgrade.py migrate "$volume"
+```
+
+If 003 is installed and 004 is still missing, run this next. Stop if
+the tables disagree with your migration history.
+
+```sh
+python3 ads/upgrade.py quota "$volume"
+```
+
+Verify the upgraded database, including any previously installed tables.
+
+```sh
+docker compose exec -T ads-database psql -X -U ads -d ads \
+  -c 'SELECT count(*), max(id) FROM ads' -c '\d import_receipts' \
+  -c '\d manual_publications' -c 'SELECT opens_at FROM manual_quota_start'
+```
+
+Compare rows, receipt data, sequences and indexes against your records.
+Keep traffic off if any check fails. The health endpoint does not check
+the schema.
+
+### Manual publication history
+
+Check the recorded `opens_at` before restarting. The `quota` command
+sets it 24 elapsed hours ahead even on an existing volume that still
+looks new. Surviving ads mix imports with manual posts and omit deleted
+listings. Starting with an empty allowance history could admit five extra
+posts per owner. Do not shorten the pause or reapply the migration.
+
+After verifying all instances run the enforcing build and the database
+checks pass, start the APIs with `docker compose up -d --build --wait`.
+Keep outside traffic blocked until read and import replay checks pass
+and you verify that a valid manual attempt during the pause returns
+`503` with the remaining delay and leaves the database unchanged. Reads,
+imports and deletes can then resume. Manual posting opens automatically
+at the stored time. A missing migration causes manual writes to fail
+with `500` even when `GET /health` succeeds.
+
+On first startup the stock sample can open immediately. Initialization
+checks for the 100 original seed IDs with historical timestamps, the
+expected sequence state and no receipts. Deletes do not rewind the
+sequence. A reset sequence or incomplete restore makes this evidence
+unreliable. Keep writes closed and recover from a consistent backup
+if the history is uncertain.
+
+Back up ads, publication events, the opening time and import receipts
+together. Deleting an ad leaves its publication record intact. Agree
+on retention and erasure with the data owner. After verifying the clock
+and resolving pending writes, an operator can run this from the repository
+root with `DATABASE_URL` set to the intended maintenance database.
+
+```sh
+psql -X -v ON_ERROR_STOP=1 "$DATABASE_URL" -f ads/internal/cmd/ads-api/dao/postgres/expire_manual_publications.sql
+```
+
+Each run removes at most 500 unlocked publication records strictly older
+than 48 elapsed hours, leaving an extra day beyond the quota window.
+Check the affected count before repeating. There is no automatic cleanup.
+Stop cleanup if the clock, restore point or publication data is suspect.
+
+### Operating the limit
+
+Test five posts, the sixth refusal and an independent import on a disposable
+stack before enabling traffic. Web and mobile owners should verify draft
+recovery and retry behavior. Operations should check clock synchronization,
+pool sizing, lock waits, backups and the opening time after restart.
+For uninterrupted posting, an alternative would require a verified day of
+complete manual history across all writers, including deletions. The
+sample has no such history.
+
+Each router admits up to five manual requests to storage alongside two
+import handlers. They share ten connections with reads and deletes. The
+owner lock serializes concurrent decisions. A manual lock wait is capped
+at three seconds or a shorter database limit. One owner can occupy all
+five slots and cause `503` for others. Canceled transactions can hold
+connections during rollback, so reads can still queue. The request budget
+does not guarantee when commit or cleanup finishes. Verify PostgreSQL
+`idle_in_transaction_session_timeout` and TCP keepalives for lost clients.
+
+Before public access require verified identity, per-owner and global
+traffic limits, upload limits, TLS, managed secrets and least privilege.
+Stage the rollout on a consistent primary. Monitor response codes,
+latency, pool waits, lingering sessions and lock contention without
+logging request contents. Investigate unexpected `429`, `503` or `500`
+rates. Stop writes and cleanup on clock uncertainty, missing events,
+schema mismatch or inconsistent recovery. A clock step backward between
+the quota decision and publication fails the write with `500`.
+
+Never mix old writers with enforcing servers. Roll back only to a compatible
+build. If an older build bypasses the limit, keep the entire stock ads API
+offline, including reads, until you can roll forward or restore consistent
+history. Stock Compose cannot block just one route.
 
 ## Deleting an ad
 
@@ -304,6 +456,7 @@ For a fresh installation, run `docker compose up -d --build --wait` to build
 the [sample stack](../README.md#launching-the-stack) and wait for its health checks.
 The example requires curl and Python 3. It creates a disposable listing and uses
 only the ID returned by that request. Expect `204` followed by `404`.
+Each run uses one manual slot for 24 hours.
 
 ```sh
 (
@@ -412,16 +565,20 @@ go test -race -shuffle=on -count=1 ./...
 go vet ./...
 ```
 
-To repeat the [lookup](internal/cmd/ads-api/get_ad_integration_test.go) and
+To run the database tests, including [lookup](internal/cmd/ads-api/get_ad_integration_test.go) and
 [write and cancellation](internal/cmd/ads-api/delete_ad_integration_test.go)
-scenarios with the variable still set, run
+scenarios, keep the variable set and run
 
 ```sh
-go test -v -count=10 -shuffle=on -run 'Postgres$' ./ads/internal/cmd/ads-api
+go test -v -count=1 -shuffle=on -run 'Postgres$' ./ads/internal/cmd/ads-api/...
 ```
+
+For ten shuffled repetitions, replace `-count=1` with `-count=10`.
 
 | Scenario | What the test verifies |
 | --- | --- |
+| Manual creation | [Quota tests](internal/cmd/ads-api/manual_integration_test.go) cover rolling expiry, deletion, imports, failures and reopening after a pause. Separate tests exercise [competing writers](internal/cmd/ads-api/manual_contention_test.go), [shutdown](internal/cmd/ads-api/import_shutdown_test.go) and [capacity recovery](internal/cmd/ads-api/manual_capacity_test.go). |
+| Manual publication storage | The [store tests](internal/cmd/ads-api/dao/postgres/manual_integration_test.go) check upgrade timing, lock waits, clock changes, transaction rollback and bounded cleanup. |
 | Lookup | IDs 1 and 4294967297 have the same low 32 bits. Each must return its own ad and seller even with a row at ID 0. A missing row and an unavailable table produce different statuses without contacting identity. |
 | Rejection and retry | The stored rows remain unchanged after denied requests. Deletion removes only the requested ad. |
 | Concurrent deletes | Two database sessions wait on the same row. With the same owner, only one delete succeeds. After a transfer, both former-owner requests return 404 and the new owner keeps the ad. |
@@ -479,7 +636,9 @@ and pushes to `main`.
 5. Delay fresh database initialization to verify TCP startup ordering.
    Check seller lookup, price precision, import rollback and replay.
    Rehearse the upgrade on a populated anonymous volume and verify that
-   unsafe volume, schema and version changes are rejected.
+   unsafe volume, schema and version changes are rejected. On fresh and
+   upgraded volumes check five manual successes, a sixth refusal, import
+   independence and quota persistence after restart.
 
 The [image checks](../.github/ci/images.sh) need an isolated Linux Docker
 daemon. They create and remove disposable projects and volumes.

@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -201,4 +203,119 @@ func TestWriteCallerContext(t *testing.T) {
 		require.Equal(t, 201, w.Code)
 	}
 	require.Equal(t, []domain.UserID{testOwner, testOwner}, owners)
+}
+
+// Re-enter the handler when it starts writing a response. Even a blocked
+// client must have given up its write slot at this point.
+type manualWriter struct {
+	*httptest.ResponseRecorder
+	onHeader func()
+}
+
+func (w manualWriter) WriteHeader(code int) {
+	w.ResponseRecorder.WriteHeader(code)
+	w.onHeader()
+}
+
+func TestManualQuotaHTTP(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls int
+		var wantDeadline time.Time
+		var outcome error
+		var nested func()
+		h := NewRouter(Usecases{CreateAd: func(ctx context.Context, req usecase.CreateAdRequest) (domain.AdID, error) {
+			calls++
+			actual, _ := ctx.Deadline()
+			require.Equal(t, wantDeadline, actual)
+			require.Equal(t, domain.UserID(testOwner), req.OwnerID)
+			if outcome == context.Canceled {
+				panic("interrupted")
+			}
+			if nested != nil {
+				nested()
+			}
+			return 7, outcome
+		}})
+		request := func(body string) *http.Request {
+			r := httptest.NewRequest("POST", "/ads", strings.NewReader(body))
+			r.Header.Set("Authorization", " "+testOwner+" ")
+			return r
+		}
+		for _, tc := range []struct {
+			body  string
+			want  int
+			retry string
+		}{
+			{zeroAd, 503, "1"}, {"{", 400, ""}, {`{"title":"","price_cents":0,"photo_url":"","user_id":"other"}`, 400, ""},
+		} {
+			r := request(tc.body)
+			r.Body = delayedEOF{r.Body}
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			require.Equal(t, tc.want, w.Code)
+			require.Equal(t, tc.retry, w.Header().Get("Retry-After"))
+			require.Empty(t, w.Body.Bytes())
+		}
+		require.Zero(t, calls)
+		wantDeadline = time.Now().Add(2 * time.Second)
+		ctx, cancel := context.WithDeadline(t.Context(), wantDeadline)
+		defer cancel()
+		for _, tc := range []struct {
+			err   error
+			code  int
+			delay string
+		}{
+			{usecase.ManualDelay{Seconds: 1 << 33, QuotaExceeded: true}, 429, "8589934592"},
+			{usecase.ManualDelay{Seconds: 84123}, 503, "84123"},
+			{usecase.ManualDelay{Seconds: 1}, 503, "1"},
+			{context.DeadlineExceeded, 500, ""},
+		} {
+			outcome = tc.err
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, request(zeroAd).WithContext(ctx))
+			require.Equal(t, tc.code, w.Code)
+			require.Equal(t, tc.delay, w.Header().Get("Retry-After"))
+			require.Empty(t, w.Body.Bytes())
+		}
+		wantDeadline = time.Now().Add(10 * time.Second)
+		outcome = context.Canceled
+		require.PanicsWithValue(t, "interrupted", func() { h.ServeHTTP(httptest.NewRecorder(), request(zeroAd)) })
+		outcome = nil
+		var next func(int)
+		next = func(depth int) {
+			w := manualWriter{httptest.NewRecorder(), func() {
+				if depth > 1 {
+					next(depth - 1)
+				}
+			}}
+			h.ServeHTTP(w, request(zeroAd))
+			require.Equal(t, 201, w.Code)
+			require.JSONEq(t, `{"id":7}`, w.Body.String())
+			require.Empty(t, w.Header().Values("Retry-After"))
+		}
+		next(6)
+		require.Equal(t, 11, calls)
+
+		// Re-enter during storage to prove all five slots survived every
+		// error and the panic. The sixth request must fail before storage.
+		depth := 0
+		nested = func() {
+			depth++
+			defer func() { depth-- }()
+			require.LessOrEqual(t, depth, 5)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, request(zeroAd))
+			if depth == 5 {
+				require.Equal(t, 503, w.Code)
+				require.Equal(t, "1", w.Header().Get("Retry-After"))
+				require.Empty(t, w.Body.Bytes())
+			} else {
+				require.Equal(t, 201, w.Code, "manual write slot lost")
+			}
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, request(zeroAd))
+		require.Equal(t, 201, w.Code)
+		require.Equal(t, 16, calls)
+	})
 }
