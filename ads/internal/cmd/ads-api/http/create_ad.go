@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"sync"
 
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/domain"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/usecase"
@@ -24,11 +25,20 @@ type createAdResponse struct {
 
 // handlerCreateAd serves POST /ads.
 func handlerCreateAd(createAd usecase.CreateAdFunc) http.HandlerFunc {
-	// Limit simultaneous manual writes on this router, independently of
-	// the per-owner rolling quota and the import handler's write slots.
-	writes := make(chan struct{}, 5)
+	// A burst from one owner should only occupy one connection here.
+	// PostgreSQL still serializes that owner across replicas.
+	var mu sync.Mutex
+	active := make(map[string]bool)
 	persist := func(ctx context.Context, req usecase.CreateAdRequest) (domain.AdID, error) {
-		defer func() { <-writes }()
+		key := domain.OwnerKey(req.OwnerID)
+		mu.Lock()
+		if active[key] || len(active) >= 3 {
+			mu.Unlock()
+			return 0, usecase.ManualDelay{Seconds: 1}
+		}
+		active[key] = true
+		mu.Unlock()
+		defer func() { mu.Lock(); delete(active, key); mu.Unlock() }()
 		return createAd(ctx, req)
 	}
 	return func(rw http.ResponseWriter, r *http.Request) {
@@ -45,11 +55,12 @@ func handlerCreateAd(createAd usecase.CreateAdFunc) http.HandlerFunc {
 			PhotoURL   *string `json:"photo_url"`
 		}
 		if !decodeBody(data, &body) || body.Title == nil || body.PriceCents == nil || body.PhotoURL == nil ||
-			!validText(*body.Title, *body.PhotoURL) || !domain.ValidOwnerUUID(owner) {
+			!validText(*body.Title, *body.PhotoURL) || !domain.ValidOwnerUUID(owner) ||
+			(domain.AdContent{Title: *body.Title, PriceCents: *body.PriceCents, PhotoURL: *body.PhotoURL}).Empty() {
 			rw.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if ctx.Err() != nil || !acquire(writes) {
+		if ctx.Err() != nil {
 			busy(rw)
 			return
 		}

@@ -132,11 +132,9 @@ func TestHeadAd(t *testing.T) {
 	store := mockdao.New(t)
 	users := mockusers.New(t)
 	ad := domain.Ad{ID: 7, UserID: "seller"}
-	store.On("GetAdByID", mock.Anything, ad.ID).Return(ad, nil).Twice()
+	store.On("GetAdByID", mock.Anything, ad.ID).Return(ad, nil).Once()
 	store.On("GetAdByID", mock.Anything, domain.AdID(8)).Return(domain.Ad{}, adsdao.ErrNotFound).Once()
 	store.On("GetAdByID", mock.Anything, domain.AdID(9)).Return(domain.Ad{}, errors.New("offline")).Once()
-	users.On("GetUserByID", mock.Anything, ad.UserID).Return(usersclient.User{UserID: ad.UserID, Nickname: "Sam"}, nil).Once()
-	users.On("GetUserByID", mock.Anything, ad.UserID).Return(usersclient.User{}, context.DeadlineExceeded).Once()
 
 	srv := httptest.NewServer(newRouter(store, users, slog.New(slog.DiscardHandler)))
 	defer srv.Close()
@@ -162,6 +160,7 @@ func TestHeadAd(t *testing.T) {
 		require.Equal(t, status, resp.StatusCode)
 		if method == http.MethodHead && status == http.StatusOK {
 			require.Equal(t, []string{"application/json"}, resp.Header.Values("Content-Type"))
+			require.Empty(t, resp.Header.Values("Content-Length"))
 		}
 		users.AssertNumberOfCalls(t, "GetUserByID", totalLookups)
 	}
@@ -172,8 +171,7 @@ func TestHeadAd(t *testing.T) {
 	check("HEAD", "/ads/9223372036854775808", 400, 0)
 	check("HEAD", "/ads/8", 404, 0)
 	check("HEAD", "/ads/9", 500, 0)
-	check("HEAD", "/ads/7", 200, 1)
-	check("HEAD", "/ads/7", 200, 2) // The seller lookup timed out.
+	check("HEAD", "/ads/7", 200, 0)
 }
 
 // A controllable lookup keeps saturation independent of the HTTP timeout.
@@ -352,7 +350,7 @@ func TestBlockedIdentityDials(t *testing.T) {
 	}))
 	defer srv.Close()
 	old := http.DefaultTransport
-	tr := old.(*http.Transport).Clone()
+	tr := identityTransport(old).(*http.Transport)
 	http.DefaultTransport = tr
 	defer func() { http.DefaultTransport = old }()
 	defer tr.CloseIdleConnections()

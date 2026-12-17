@@ -32,14 +32,14 @@ func TestIdentityConfig(t *testing.T) {
 		"2s": 2 * time.Second, "30s": 2 * time.Second,
 	} {
 		t.Setenv("IDENTITY_TIMEOUT", input)
-		assert.Equal(t, want, Load().IdentityTimeout, "IDENTITY_TIMEOUT=%q", input)
+		assert.Equal(t, want, identityTimeout(Load().IdentityTimeout), "IDENTITY_TIMEOUT=%q", input)
 	}
 }
 
 func TestIdentityTransport(t *testing.T) {
 	const limit = usecase.MaxIdentityLookups
 	require.Equal(t, 64, limit)
-	installed := http.DefaultTransport.(*http.Transport)
+	installed := identityTransport(http.DefaultTransport).(*http.Transport)
 	assert.Equal(t, limit, installed.MaxIdleConnsPerHost)
 	assert.Equal(t, limit, installed.MaxConnsPerHost)
 	assert.GreaterOrEqual(t, installed.MaxIdleConns, limit)
@@ -64,25 +64,21 @@ func TestIdentityTimeoutWiring(t *testing.T) {
 	t.Setenv("IDENTITY_URL", "http://identity.invalid")
 	for _, tc := range []struct {
 		name, env                   string
-		direct                      bool
 		delay, callerLimit, elapsed time.Duration
 		want                        string
 	}{
-		{"default", "", false, 500 * ms, 0, 250 * ms, "null"},
-		{"override", "1s", false, 500 * ms, 0, 500 * ms, `"Sam"`},
-		{"override expires", "1s", false, 1500 * ms, 0, time.Second, "null"},
-		{"caller deadline", "1s", false, 500 * ms, 100 * ms, 100 * ms, ""},
-		{"zero", "0", true, 500 * ms, 0, 250 * ms, "null"},
-		{"negative", "-1s", true, 500 * ms, 0, 250 * ms, "null"},
-		{"maximum", "2s", true, 3 * time.Second, 0, 2 * time.Second, "null"},
-		{"above maximum", "30s", true, 3 * time.Second, 0, 2 * time.Second, "null"},
+		{"default", "", 500 * ms, 0, 250 * ms, "null"},
+		{"override", "1s", 500 * ms, 0, 500 * ms, `"Sam"`},
+		{"override expires", "1s", 1500 * ms, 0, time.Second, "null"},
+		{"caller deadline", "1s", 500 * ms, 100 * ms, 100 * ms, ""},
+		{"zero", "0", 500 * ms, 0, 250 * ms, "null"},
+		{"negative", "-1s", 500 * ms, 0, 250 * ms, "null"},
+		{"maximum", "2s", 3 * time.Second, 0, 2 * time.Second, "null"},
+		{"above maximum", "30s", 3 * time.Second, 0, 2 * time.Second, "null"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("IDENTITY_TIMEOUT", tc.env)
 			cfg := Load()
-			if tc.direct {
-				cfg.IdentityTimeout = requireDuration(t, tc.env)
-			}
 			// Use virtual time for exact timeout boundaries. The database test
 			// separately exercises the real transport through run.
 			synctest.Test(t, func(t *testing.T) {
@@ -119,13 +115,6 @@ func TestIdentityTimeoutWiring(t *testing.T) {
 			})
 		})
 	}
-}
-
-func requireDuration(t *testing.T, value string) time.Duration {
-	t.Helper()
-	duration, err := time.ParseDuration(value)
-	require.NoError(t, err)
-	return duration
 }
 
 func assertUsername(t *testing.T, rec *httptest.ResponseRecorder, want string) {

@@ -41,7 +41,7 @@ func handlerGetAd(getAd usecase.GetAdByIDFunc) http.HandlerFunc {
 			return
 		}
 
-		ad, err := getAd(r.Context(), adID)
+		ad, err := getAd(r.Context(), adID, r.Method != http.MethodHead)
 		if err != nil {
 			if errors.Is(err, adsdao.ErrNotFound) {
 				rw.WriteHeader(http.StatusNotFound)
@@ -53,6 +53,9 @@ func handlerGetAd(getAd usecase.GetAdByIDFunc) http.HandlerFunc {
 		}
 
 		rw.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodHead {
+			return
+		}
 		_ = json.NewEncoder(rw).Encode(adToGetAdResponse(ad))
 	}
 }
