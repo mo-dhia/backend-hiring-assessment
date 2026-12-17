@@ -65,7 +65,7 @@ def upgrade():
         Path(sys.argv[1]).write_text(volume)
         run(*tool, "recreate", volume)
         run(*tool, "migrate", volume)
-        run(*tool, "quota", volume)
+        run(*tool, "quota", volume, "--start-now")
 
 
 if __name__ == "__main__":
@@ -88,6 +88,8 @@ if __name__ == "__main__":
     upgrade()
     address = start()
     assert request("GET", "/ads/1", 200)["title"] == "Leather sofa #1"
-    request("POST", "/ads", 503, AD)
+    for _ in range(5):
+        request("POST", "/ads", 201, AD)
+    request("POST", "/ads", 429, AD)
     request("POST", "/ads/import", 201, {"ads": [AD]}, "after-upgrade")
     print("Populated database upgrade passed")

@@ -24,9 +24,7 @@ lists the request and response formats.
 
 **Already running the sample?** Follow the [database upgrade steps](ads/README.md#upgrading-an-existing-compose-database)
 before starting a new build. Existing databases need migration 003 for
-safe import retries and 004 for manual posts. The upgrade pauses manual
-creation for 24 hours. Reads, deletes and imports can resume once the
-upgrade checks pass. Taking the stack down can detach your data volume.
+safe import retries and 004 for manual posts. Choose when quota accounting starts before migrating. Taking the stack down can detach your data volume.
 
 For a fresh start, use a clean checkout on an isolated host. The sample
 trusts caller-supplied user IDs and uses local database credentials.
