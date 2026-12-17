@@ -42,7 +42,10 @@ def check(doc):
     schema = OAS30Validator(expand(doc, body["schema"]))
     item = {"title": "free"}
     schema.validate({"ads": [item] * 500})
-    for invalid in [[None], [{}], [{"user_id": "x"}], [item] * 501,
+    # A validator must let the API check for matching legacy receipts.
+    for legacy in [None, {}]:
+        schema.validate({"ads": [legacy]})
+    for invalid in [[{"user_id": "x"}], [item] * 501,
                     [{"price_cents": 2**63}], [{"price_cents": -2**63 - 1}]]:
         if schema.is_valid({"ads": invalid}):
             raise ValueError("import schema accepted invalid input")

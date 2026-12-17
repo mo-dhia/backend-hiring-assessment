@@ -8,7 +8,10 @@ export ADS_PORT=0 ADS_DB_PORT=0
 cache=$(docker volume create)
 cleanup() {
   docker compose down -v --rmi local --remove-orphans
-  if [[ -s $tmp/volume ]]; then docker volume rm -f "$(cat "$tmp/volume")"; fi
+  if [[ -s $tmp/volume ]]; then
+    mapfile -t volumes < "$tmp/volume"
+    docker volume rm -f "${volumes[@]}"
+  fi
   docker volume rm "$cache"
   rm -rf "$tmp"
 }
