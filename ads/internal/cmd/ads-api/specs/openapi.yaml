@@ -26,6 +26,7 @@ paths:
   /ads:
     get:
       summary: List ads
+      description: Returns every match with no guaranteed order. No seller lookup is performed.
       operationId: listAds
       tags: [ads]
       parameters:
@@ -161,7 +162,8 @@ paths:
         A lost reply or commit error can leave a completed batch in storage.
         Without a key, reconcile before resubmitting to avoid duplicates.
         The API checks the caller header, capacity, key and declared size
-        in that order. A matching historical receipt still replays before the blank-ad check.
+        in that order. A matching historical receipt still replays before
+        the blank-ad check.
       parameters:
         - in: header
           name: Idempotency-Key
