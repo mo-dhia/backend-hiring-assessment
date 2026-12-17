@@ -2,8 +2,6 @@ package usecase
 
 import (
 	"context"
-	"database/sql"
-	"database/sql/driver"
 	"errors"
 
 	adsdao "github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao"
@@ -46,11 +44,8 @@ func (d ManualDelay) Error() string {
 	return "manual publication temporarily unavailable"
 }
 
-func manualFailure(ctx context.Context, err error) error {
-	// Cancellation can race with automatic rollback or connection disposal.
-	// Preserve a confirmed storage error even if the caller has since left.
-	interrupted := ctx.Err() != nil && (errors.Is(err, sql.ErrTxDone) || errors.Is(err, driver.ErrBadConn))
-	if interrupted || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || lockUnavailable(err) {
+func manualFailure(err error) error {
+	if errors.Is(err, adsdao.ErrBusy) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return ManualDelay{Seconds: 1}
 	}
 	return err
@@ -62,13 +57,13 @@ func (uc createAd) createAd(ctx context.Context, req CreateAdRequest) (domain.Ad
 	}
 	tx, err := uc.adDAO.Begin(ctx)
 	if err != nil {
-		return 0, manualFailure(ctx, err)
+		return 0, manualFailure(err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	q, err := tx.CheckManualQuota(ctx, req.OwnerID)
 	if err != nil {
-		return 0, manualFailure(ctx, err)
+		return 0, manualFailure(err)
 	}
 	if q.PauseSeconds > 0 {
 		return 0, ManualDelay{Seconds: q.PauseSeconds}
@@ -81,10 +76,10 @@ func (uc createAd) createAd(ctx context.Context, req CreateAdRequest) (domain.Ad
 	}
 	id, err := tx.CreateAd(ctx, adsdao.CreateAdRequest(req))
 	if err != nil {
-		return 0, manualFailure(ctx, err)
+		return 0, manualFailure(err)
 	}
 	if err := tx.RecordManualPublication(ctx, id, req.OwnerID, q.CheckedAt); err != nil {
-		return 0, manualFailure(ctx, err)
+		return 0, manualFailure(err)
 	}
 	if ctx.Err() != nil {
 		return 0, ManualDelay{Seconds: 1}
@@ -92,7 +87,7 @@ func (uc createAd) createAd(ctx context.Context, req CreateAdRequest) (domain.Ad
 	// A lost confirmation can leave both rows committed. Only an explicit
 	// lock rejection is safe to retry once Commit has been attempted.
 	if err := tx.Commit(); err != nil {
-		if lockUnavailable(err) {
+		if errors.Is(err, adsdao.ErrBusy) {
 			return 0, ManualDelay{Seconds: 1}
 		}
 		return 0, err

@@ -7,7 +7,7 @@ info:
     Send GET, HEAD and DELETE without a request body. On HTTP/1 the server
     closes the connection after replying if it leaves a body unread.
     This includes writes rejected before the upload finishes.
-  version: "1.6.0"
+  version: "1.7.0"
 
 servers:
   - url: http://localhost:8080
@@ -31,13 +31,13 @@ paths:
       parameters:
         - name: title
           in: query
-          description: Case-insensitive substring match on the ad title.
+          description: Case-insensitive PostgreSQL pattern within the title. % matches any string and _ matches one character.
           schema:
             type: string
           example: bike
         - name: user_id
           in: query
-          description: Filter ads belonging to this owner.
+          description: Match the owner UUID regardless of case, braces or optional hyphens. Invalid UUIDs match no ads.
           schema:
             type: string
           example: "00000000-0000-0000-0000-000000000001"
@@ -82,7 +82,8 @@ paths:
         database publication timestamp recorded just before commit, even
         if deleted or the reply is lost. Imports are independent. Upload
         and storage share a 10-second deadline. Earlier deadlines win.
-        Error bodies are empty. A 500 or lost response can mean the ad
+        Each process admits three concurrent manual writes, at most one per owner.
+        Additional attempts receive 503. A 500 or lost response can mean the ad
         was published. Check the outcome before sending it again.
       tags: [ads]
       security:
@@ -302,7 +303,16 @@ paths:
         "404":
           description: The ad is absent, the caller does not own it, or the caller UUID is invalid.
         "500":
-          description: Unexpected server error.
+          description: Storage error or two-second deadline exceeded. The outcome may be unknown.
+        "503":
+          description: Both delete slots are in use. The request did not reach storage.
+          headers:
+            Retry-After:
+              required: true
+              description: Seconds to wait before retrying.
+              schema:
+                type: integer
+                enum: [1]
 
 components:
   securitySchemes:

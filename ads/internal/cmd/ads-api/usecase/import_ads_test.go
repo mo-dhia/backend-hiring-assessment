@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/domain"
@@ -99,7 +98,7 @@ func (l receiptLog) Write(p []byte) (int, error) {
 func TestImportAds(t *testing.T) {
 	boom := errors.New("storage")
 	busy := usecase.ErrImportBusy
-	lock := fmt.Errorf("wrapped: %w", &pgconn.PgError{Code: "55P03"})
+	lock := fmt.Errorf("wrapped: %w", dao.ErrBusy)
 	req := usecase.ImportAdsRequest{OwnerID: "owner", Ads: []usecase.ImportItem{{Title: "x", PriceCents: -1, PhotoURL: "p"}, {Title: "y"}}}
 	for _, tc := range []struct {
 		name                        string

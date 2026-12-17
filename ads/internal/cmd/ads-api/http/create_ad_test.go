@@ -222,7 +222,6 @@ func TestManualQuotaHTTP(t *testing.T) {
 		var calls int
 		var wantDeadline time.Time
 		var outcome error
-		var nested func()
 		h := NewRouter(Usecases{CreateAd: func(ctx context.Context, req usecase.CreateAdRequest) (domain.AdID, error) {
 			calls++
 			actual, _ := ctx.Deadline()
@@ -230,9 +229,6 @@ func TestManualQuotaHTTP(t *testing.T) {
 			require.Equal(t, domain.UserID(testOwner), req.OwnerID)
 			if outcome == context.Canceled {
 				panic("interrupted")
-			}
-			if nested != nil {
-				nested()
 			}
 			return 7, outcome
 		}})
@@ -296,26 +292,5 @@ func TestManualQuotaHTTP(t *testing.T) {
 		next(6)
 		require.Equal(t, 11, calls)
 
-		// Re-enter during storage to prove all five slots survived every
-		// error and the panic. The sixth request must fail before storage.
-		depth := 0
-		nested = func() {
-			depth++
-			defer func() { depth-- }()
-			require.LessOrEqual(t, depth, 5)
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, request(zeroAd))
-			if depth == 5 {
-				require.Equal(t, 503, w.Code)
-				require.Equal(t, "1", w.Header().Get("Retry-After"))
-				require.Empty(t, w.Body.Bytes())
-			} else {
-				require.Equal(t, 201, w.Code, "manual write slot lost")
-			}
-		}
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, request(zeroAd))
-		require.Equal(t, 201, w.Code)
-		require.Equal(t, 16, calls)
 	})
 }

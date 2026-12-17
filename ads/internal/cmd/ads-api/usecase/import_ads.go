@@ -26,11 +26,6 @@ type ImportItem struct {
 
 var ErrImportBusy = errors.New("import capacity or deadline exhausted")
 
-func lockUnavailable(err error) bool {
-	var state interface{ SQLState() string }
-	return errors.As(err, &state) && state.SQLState() == "55P03"
-}
-
 // A deadline before Commit prevents the batch from being published.
 func beforeCommit(ctx context.Context, err error) error {
 	// A cancellation racing with a confirmed receipt result must not turn
@@ -38,7 +33,7 @@ func beforeCommit(ctx context.Context, err error) error {
 	if errors.Is(err, dao.ErrBadReceipt) || errors.Is(err, dao.ErrImportConflict) {
 		return err
 	}
-	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || lockUnavailable(err) {
+	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, dao.ErrBusy) {
 		return ErrImportBusy
 	}
 	return err
@@ -104,7 +99,7 @@ func importTransaction(db dao.DAO) ImportAdsFunc {
 		// A missing acknowledgement can leave a committed batch behind.
 		// Only a confirmed server lock rejection is safe to call transient here.
 		if err := tx.Commit(); err != nil {
-			if lockUnavailable(err) {
+			if errors.Is(err, dao.ErrBusy) {
 				return nil, ErrImportBusy
 			}
 			return nil, err
