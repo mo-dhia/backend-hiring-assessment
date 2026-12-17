@@ -7,37 +7,20 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
+	"os"
 	"os/signal"
-	"sync"
 	"syscall"
 	"time"
 )
-
-// net/http logs temporary accept errors before retrying. Shutdown waits for
-// that loop, so a slow sink must not hold it up. Keep at most one write
-// in flight per server and drop overlapping diagnostics, including panics.
-type serverLog struct {
-	mu sync.Mutex
-}
-
-func (w *serverLog) Write(p []byte) (int, error) {
-	if !w.mu.TryLock() {
-		return len(p), nil
-	}
-	// Take ownership before the caller reuses its buffer.
-	go func(line string) {
-		defer w.mu.Unlock()
-		log.Print(line)
-	}(string(p))
-	return len(p), nil
-}
 
 func newServer(addr string, handler http.Handler) *http.Server {
 	return &http.Server{
 		Addr:              addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
-		ErrorLog:          log.New(&serverLog{}, "", 0),
+		// Keep accept errors and panic reports independent of the
+		// application logger's mutex. Never discard overlapping reports.
+		ErrorLog: log.New(os.Stderr, "", log.LstdFlags),
 	}
 }
 

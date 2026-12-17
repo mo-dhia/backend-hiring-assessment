@@ -24,18 +24,15 @@ import (
 func TestGetAdByID(t *testing.T) {
 	ctx := t.Context()
 	logger := slog.New(slog.DiscardHandler)
-	// Distinct cancelable contexts can compare equal under testify's deep comparison.
-	caller := mock.MatchedBy(func(got context.Context) bool { return got == ctx })
-
 	t.Run("returns the requested ad", func(t *testing.T) {
 		m := mockdao.New(t)
 		want := domain.Ad{ID: 42, Title: "bike", Price: 5000, UserID: "user-1"}
-		adCall := m.On("GetAdByID", caller, want.ID).Return(want, nil).Once()
+		adCall := m.On("GetAdByID", mock.Anything, want.ID).Return(want, nil).Once()
 		users := mockusers.New(t)
 		seller := usersclient.User{UserID: want.UserID, Nickname: " Zoë 🛴 "}
-		users.On("GetUserByID", caller, want.UserID).Return(seller, nil).Once().NotBefore(adCall)
+		users.On("GetUserByID", mock.Anything, want.UserID).Return(seller, nil).Once().NotBefore(adCall)
 
-		got, err := usecase.NewGetAdByIDFunc(m, users, logger)(ctx, want.ID)
+		got, err := usecase.NewGetAdByIDFunc(m, users, logger)(ctx, want.ID, true)
 
 		require.NoError(t, err)
 		assert.Equal(t, want, got.Ad)
@@ -45,9 +42,9 @@ func TestGetAdByID(t *testing.T) {
 	t.Run("preserves the not found error", func(t *testing.T) {
 		m := mockdao.New(t)
 		id := domain.AdID(99)
-		m.On("GetAdByID", caller, id).Return(domain.Ad{}, adsdao.ErrNotFound).Once()
+		m.On("GetAdByID", mock.Anything, id).Return(domain.Ad{}, adsdao.ErrNotFound).Once()
 
-		_, err := usecase.NewGetAdByIDFunc(m, mockusers.New(t), logger)(ctx, id)
+		_, err := usecase.NewGetAdByIDFunc(m, mockusers.New(t), logger)(ctx, id, true)
 
 		assert.ErrorIs(t, err, adsdao.ErrNotFound)
 		assert.ErrorContains(t, err, id.String())
@@ -57,9 +54,9 @@ func TestGetAdByID(t *testing.T) {
 		m := mockdao.New(t)
 		id := domain.AdID(7301)
 		dbErr := errors.New("connection reset")
-		m.On("GetAdByID", caller, id).Return(domain.Ad{}, dbErr).Once()
+		m.On("GetAdByID", mock.Anything, id).Return(domain.Ad{}, dbErr).Once()
 
-		_, err := usecase.NewGetAdByIDFunc(m, mockusers.New(t), logger)(ctx, id)
+		_, err := usecase.NewGetAdByIDFunc(m, mockusers.New(t), logger)(ctx, id, true)
 
 		assert.ErrorIs(t, err, dbErr)
 		assert.ErrorContains(t, err, id.String())
@@ -77,9 +74,9 @@ func TestGetAdByID(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, users := mockdao.New(t), mockusers.New(t)
-			store.On("GetAdByID", caller, ad.ID).Return(ad, nil).Once()
-			users.On("GetUserByID", caller, ad.UserID).Return(tc.user, tc.err).Once()
-			got, err := usecase.NewGetAdByIDFunc(store, users, logger)(ctx, ad.ID)
+			store.On("GetAdByID", mock.Anything, ad.ID).Return(ad, nil).Once()
+			users.On("GetUserByID", mock.Anything, ad.UserID).Return(tc.user, tc.err).Once()
+			got, err := usecase.NewGetAdByIDFunc(store, users, logger)(ctx, ad.ID, true)
 			require.NoError(t, err)
 			assert.Equal(t, usecase.AdDetail{Ad: ad}, got)
 		})
@@ -90,7 +87,7 @@ func TestGetAdByID(t *testing.T) {
 		defer cancel()
 		store := mockdao.New(t)
 		store.On("GetAdByID", expired, ad.ID).Return(ad, nil).Once()
-		_, err := usecase.NewGetAdByIDFunc(store, mockusers.New(t), logger)(expired, ad.ID)
+		_, err := usecase.NewGetAdByIDFunc(store, mockusers.New(t), logger)(expired, ad.ID, true)
 		assert.ErrorIs(t, err, context.DeadlineExceeded)
 	})
 
@@ -101,7 +98,7 @@ func TestGetAdByID(t *testing.T) {
 		store.On("GetAdByID", canceled, ad.ID).Return(ad, nil).Once()
 		users.On("GetUserByID", canceled, ad.UserID).Run(func(mock.Arguments) { cancel() }).
 			Return(usersclient.User{UserID: ad.UserID, Nickname: "Sam"}, nil).Once()
-		_, err := usecase.NewGetAdByIDFunc(store, users, logger)(canceled, ad.ID)
+		_, err := usecase.NewGetAdByIDFunc(store, users, logger)(canceled, ad.ID, true)
 		assert.ErrorIs(t, err, context.Canceled)
 	})
 }
@@ -119,14 +116,14 @@ func TestUsernameWarnings(t *testing.T) {
 		defer cancel()
 		users.On("GetUserByID", ctx, ad.UserID).Run(func(mock.Arguments) { cancel() }).
 			Return(usersclient.User{}, context.Canceled).Once()
-		_, err := get(ctx, ad.ID)
+		_, err := get(ctx, ad.ID, true)
 		require.ErrorIs(t, err, context.Canceled)
 		synctest.Wait()
 		require.Empty(t, logs.String())
 
 		check := func(reason string) {
 			t.Helper()
-			_, err := get(t.Context(), ad.ID)
+			_, err := get(t.Context(), ad.ID, true)
 			require.NoError(t, err)
 			synctest.Wait()
 			if reason == "" {

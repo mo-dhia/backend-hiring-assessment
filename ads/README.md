@@ -56,10 +56,8 @@ shown above apart from `username`.
 ### Checking an ad with HEAD
 
 `HEAD /ads/{adID}` returns the status and headers without a response body.
-It runs the same handler as `GET`. When the ad exists, the request can use a
-seller lookup slot and wait up to `IDENTITY_TIMEOUT` (250 ms by default). An
-earlier caller deadline wins. If the user service times out or all slots are
-busy, the API still returns `200`.
+The API skips the seller lookup and omits Content-Length because the size
+of the GET response depends on the seller's name.
 
 | Status | What happened |
 | --- | --- |
@@ -518,13 +516,9 @@ can also cause lost warnings.
 ### Shutting down
 
 On SIGINT or SIGTERM, both APIs start their five-second shutdown window
-without writing a `shutting down` message. Go reports temporary accept errors
-before retrying a connection. Both servers send those reports asynchronously
-so a blocked warning on stderr cannot stall retries or hold up shutdown.
-Each server allows one `net/http` diagnostic in flight. It drops overlapping
-messages, including reports of recovered panics, and can lose the last message
-on exit. A stalled writer can hold one goroutine per server. Startup logs
-and errors during shutdown or database close can still block.
+without waiting for seller warnings. The server writes panic reports and
+listener errors directly to stderr with a separate logger. Drain stderr
+continuously. A blocked output pipe can still delay diagnostics.
 
 When stopping the sample stack after a burst, stop the ads API first so its
 connections close. An unused connection to the sample user service can take
@@ -612,9 +606,8 @@ child process while a seller warning holds the logger. Shutdown must
 finish before the test releases the writer.
 
 `TestAcceptDuringBlockedWarning` injects two temporary listener errors and checks
-that a new request succeeds, shutdown completes and the first diagnostic arrives
-intact after release. `TestServerErrorLog` checks buffer reuse, overlapping
-writes and recovery.
+that the server accepts requests and shuts down while an optional warning
+is blocked. `TestServerErrorLog` verifies concurrent panic reports.
 
 ## Continuous integration
 
