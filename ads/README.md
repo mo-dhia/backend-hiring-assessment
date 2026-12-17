@@ -78,8 +78,7 @@ API is running, use `GET /health`. It skips both lookups.
 
 You can publish **five manual ads per owner in a rolling 24 hours**.
 Send one JSON object to `POST /ads` with the owner's UUID in `Authorization`.
-Include `title`, `price_cents` and `photo_url`. Empty strings and zero
-are valid. See the [creation example](../README.md#api).
+Include `title`, `price_cents` and `photo_url`. Free ads need a nonblank title or photo. See the [creation example](../README.md#api).
 
 A `201` response such as `{"id":101}` confirms a new publication. Each
 successful submission counts, including identical requests. Deleting an ad
@@ -198,7 +197,7 @@ Never recycle a key. The server does not retry imports for you.
 | `400` | Send a nonempty body. Check the key, owner UUID, syntax, field names and types. No ads were saved. |
 | `408` | The upload took too long. |
 | `409` | This owner already used the key for different ads. Compare the original request before taking any action. |
-| `413` | Limit the upload to 1 MiB or split the batch. The 501st item takes priority over later input errors. |
+| `413` | Limit the upload to 1 MiB or split the batch. A complete 501st item takes priority over later input errors. |
 | `500` | The outcome may be uncertain. Check for a completed batch. |
 | `503` | The service is busy, the deadline expired before commit or a lock was unavailable. Wait at least the second specified by `Retry-After`. |
 
@@ -214,10 +213,8 @@ up an upload slot for ten seconds. Manual creation uses neither limit.
 Send only one `ads` field. Repeating it, even with a change of case,
 returns `400`.
 
-The sample trusts the header. A nonempty batch with an invalid owner UUID
-now returns `400`. An empty batch without a key accepts any nonblank owner
-and returns `201` with `{"ids":[]}`. With a key, even an empty batch
-requires a valid UUID and reserves the key. Anyone who can supply another
+Every batch requires a valid owner UUID. Empty batches return `{"ids":[]}`. With a key, even an empty batch
+reserves the key. Anyone who can supply another
 owner's UUID can reserve their keys or replay a known request. Restrict
 access to trusted callers and rate limit uploads.
 
@@ -225,8 +222,7 @@ Send each field at most once. The decoder treats `Title` and `title` as
 the same field. Check the array before submitting it.
 
 - `{"ads":null}`, `{"ads":[]}`, `{}` and a JSON `null` body create no ads.
-- `{"ads":[null]}` and `{"ads":[{}]}` each create **one ad** with empty
-  strings and a zero price. Missing or null fields also use these defaults.
+- `{"ads":[null]}` and `{"ads":[{}]}` fail for new writes. Include a nonblank title or photo, or a nonzero price. A prior receipt still replays before this validation.
 
 ### Rolling out retries
 

@@ -55,7 +55,8 @@ func handlerCreateAd(createAd usecase.CreateAdFunc) http.HandlerFunc {
 			PhotoURL   *string `json:"photo_url"`
 		}
 		if !decodeBody(data, &body) || body.Title == nil || body.PriceCents == nil || body.PhotoURL == nil ||
-			!validText(*body.Title, *body.PhotoURL) || !domain.ValidOwnerUUID(owner) {
+			!validText(*body.Title, *body.PhotoURL) || !domain.ValidOwnerUUID(owner) ||
+			(domain.AdContent{Title: *body.Title, PriceCents: *body.PriceCents, PhotoURL: *body.PhotoURL}).Empty() {
 			rw.WriteHeader(http.StatusBadRequest)
 			return
 		}

@@ -130,19 +130,20 @@ func TestHandlerCreateAd(t *testing.T) {
 }
 
 const testOwner = "aaaaaaaa-0000-0000-0000-000000000001"
-const zeroAd = `{"title":"","price_cents":0,"photo_url":""}`
+const zeroAd = `{"title":"Free","price_cents":0,"photo_url":""}`
 
 func TestCreateBody(t *testing.T) {
 	var calls int
 	router := NewRouter(Usecases{CreateAd: func(ctx context.Context, req usecase.CreateAdRequest) (domain.AdID, error) {
 		calls++
-		require.Equal(t, usecase.CreateAdRequest{OwnerID: testOwner}, req)
+		require.Equal(t, usecase.CreateAdRequest{Title: "Free", OwnerID: testOwner}, req)
 		return 7, nil
 	}})
 	for _, tc := range []struct {
 		body, owner string
 		want        int
 	}{
+		{`{"title":"","price_cents":0,"photo_url":""}`, testOwner, 400},
 		{zeroAd, testOwner, 201}, {zeroAd + " ", testOwner, 201},
 		{zeroAd, "invalid", 400}, {zeroAd, " \t ", 401},
 		{"", testOwner, 400}, {"null", testOwner, 400}, {"{}", testOwner, 400},

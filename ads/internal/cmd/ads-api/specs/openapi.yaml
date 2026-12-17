@@ -73,7 +73,7 @@ paths:
       description: |
         Supply the owner's UUID in Authorization. Send one JSON object, up to
         1 MiB including whitespace, within 10 seconds. All three fields are
-        required. Empty strings and zero are valid. Null and embedded NUL
+        required. With zero cents, supply a nonblank title or photo. Null and NUL
         characters are invalid. Omit Idempotency-Key and disable automatic
         retries. The server ignores that key on this route.
 
@@ -161,7 +161,7 @@ paths:
         A lost reply or commit error can leave a completed batch in storage.
         Without a key, reconcile before resubmitting to avoid duplicates.
         The API checks the caller header, capacity, key and declared size
-        in that order. It validates the whole batch before writing.
+        in that order. A matching historical receipt still replays before the blank-ad check.
       parameters:
         - in: header
           name: Idempotency-Key
@@ -195,7 +195,7 @@ paths:
         "201":
           description: |
             IDs in request order, including on replay. Empty batches return
-            an empty array. Only unkeyed empty batches accept any nonblank owner.
+            an empty array. Every batch requires a valid owner UUID.
           content:
             application/json:
               schema:
@@ -206,7 +206,7 @@ paths:
           description: |
             Invalid or trailing input, unknown fields, embedded NUL, an
             invalid value, a repeated or invalid key, or an invalid owner
-            UUID on a keyed or nonempty batch.
+            UUID. New batches cannot contain blank ads.
             No ads were saved. The response has no body.
         "401":
           description: The Authorization header is missing or blank. The response has no body.
@@ -215,7 +215,7 @@ paths:
         "409":
           description: The owner already used this key with different ad values or order.
         "413":
-          description: The request exceeds 1 MiB or 500 ads.
+          description: The request exceeds 1 MiB or contains a complete 501st value, even if later input is malformed.
         "500":
           description: A storage error occurred. The commit outcome may be unknown.
         "503":
@@ -393,13 +393,12 @@ components:
 
     ImportAdItem:
       type: object
-      nullable: true
+      minProperties: 1
       additionalProperties: false
       description: |
-        All three fields are optional. Use each name at most once.
+        Use each name at most once. Include a nonblank title or photo, or a nonzero price.
         Missing or null strings default to an empty string, and a missing
-        or null price defaults to zero. A null item or an empty object
-        creates one ad with all three defaults.
+        or null price defaults to zero.
       properties:
         title:
           type: string

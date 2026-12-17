@@ -52,13 +52,7 @@ func (d *DAO) ReserveImport(ctx context.Context, b dao.ImportBatch) ([]domain.Ad
 	if !intact || len(hash) != len(b.RequestHash) || json.Unmarshal(raw, &ids) != nil || ids == nil || len(ids) != count {
 		return nil, dao.ErrBadReceipt
 	}
-	seen := make(map[domain.AdID]bool, count)
-	for _, id := range ids {
-		if id <= 0 || seen[id] {
-			return nil, dao.ErrBadReceipt
-		}
-		seen[id] = true
-	}
+	// import_result_v1 already checks that every ID is positive and unique.
 	if !bytes.Equal(hash, b.RequestHash[:]) || b.Count != count {
 		return nil, dao.ErrImportConflict
 	}

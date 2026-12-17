@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/domain"
@@ -15,14 +16,10 @@ type ImportAdsFunc func(context.Context, ImportAdsRequest) ([]domain.AdID, error
 type ImportAdsRequest struct {
 	Key     string
 	OwnerID domain.UserID
-	Ads     []ImportItem
+	Ads     []domain.AdContent
 }
 
-type ImportItem struct {
-	Title      string
-	PriceCents int64
-	PhotoURL   string
-}
+var ErrEmptyAd = errors.New("empty listing")
 
 var ErrImportBusy = errors.New("import capacity or deadline exhausted")
 
@@ -54,12 +51,16 @@ func NewImportAdsFunc(db dao.DAO, logger *slog.Logger) ImportAdsFunc {
 
 func importTransaction(db dao.DAO) ImportAdsFunc {
 	return func(ctx context.Context, req ImportAdsRequest) ([]domain.AdID, error) {
-		ids := make([]domain.AdID, 0, len(req.Ads))
+		ids := []domain.AdID{}
 		if len(req.Ads) == 0 && req.Key == "" {
 			return ids, nil
 		}
 		if ctx.Err() != nil {
 			return nil, ErrImportBusy
+		}
+		empty := slices.ContainsFunc(req.Ads, domain.AdContent.Empty)
+		if empty && req.Key == "" {
+			return nil, ErrEmptyAd
 		}
 		tx, err := db.Begin(ctx)
 		if err != nil {
@@ -78,15 +79,16 @@ func importTransaction(db dao.DAO) ImportAdsFunc {
 				return prior, nil
 			}
 		}
-		for _, ad := range req.Ads {
-			if ctx.Err() != nil {
-				return nil, ErrImportBusy
-			}
-			id, err := tx.CreateAd(ctx, dao.CreateAdRequest{OwnerID: req.OwnerID, Title: ad.Title, PriceCents: ad.PriceCents, PhotoURL: ad.PhotoURL})
+		// Existing receipts predate content validation. A replay returns
+		// the old IDs, and conflicts still win over a changed content rule.
+		if empty {
+			return nil, ErrEmptyAd
+		}
+		if len(req.Ads) > 0 {
+			ids, err = tx.CreateAds(ctx, req.OwnerID, req.Ads)
 			if err != nil {
 				return nil, beforeCommit(ctx, err)
 			}
-			ids = append(ids, id)
 		}
 		if req.Key != "" {
 			if err := tx.CompleteImport(ctx, batch, ids); err != nil {
