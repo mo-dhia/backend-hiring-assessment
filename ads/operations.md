@@ -32,7 +32,7 @@ docker compose exec -T ads-database psql -X -U ads -d ads \
    - **From cutover**, with Product agreement, run `python3 ads/upgrade.py quota "$volume" --start-now`. Deploy every enforcing writer together. The next five manual posts count immediately. Five earlier posts and five new ones could fall within the first day. After 24 hours the ledger covers the full window.
    - **Including the previous day**, prepare authoritative events or first record every manual post across all writers for a full day, retaining deletions. That preparation needs a separate deployment. Without reliable history, `python3 ads/upgrade.py quota "$volume"` keeps the conservative 24-hour pause. During it manual posts return `503` with the remaining delay. Reads, deletes and imports can resume.
 
-5. Verify rows, receipt indexes and `SELECT opens_at FROM manual_quota_start`. Run `docker compose up -d --build --wait`. Check reads, a known import replay and quota behavior before opening traffic. A healthy process can still lack a migration. During rollback keep older writers fenced if they cannot record publications or honor receipts. Reconcile uncertain commits before reopening.
+5. Verify rows, receipt indexes and `SELECT opens_at FROM manual_quota_start`. Run `docker compose up -d --build --wait`. The default stack is read-only. [Configure the issuer](README.md#enabling-writes) before checking a known import replay and the manual quota. For a scheduled pause compare `Retry-After` against `opens_at`. A one-second verification failure does not establish a pause. Check reads before opening traffic. A healthy process can still lack a migration. During rollback keep all UUID-header writers fenced, even those that record publications and honor receipts. Reconcile uncertain commits before reopening.
 
 ## Capacity and failure handling
 
@@ -41,19 +41,117 @@ These are per-process starting limits for a read-heavy workload. Size them again
 | Resource | Limit | Reason |
 | --- | --- | --- |
 | PostgreSQL | 10 open, 5 idle, one-hour lifetime | Keep a small reusable pool per process. |
+| Token verification | 16 checks, one second each | Verify before granting any write capacity. |
 | Manual posts | 3 active owners, one request per owner | A busy seller cannot take all local manual slots. Other replicas serialize on a transaction lock with a three-second timeout per lock. |
 | Imports | 8 uploads, 2 transactions | Bound buffered batches and database work. Each POST has a 1 MiB limit and a ten-second budget. |
-| Deletes | 2 calls, two seconds each | Keep blocked row updates from consuming the pool. |
+| Deletes | 2 calls, two seconds each | Share the deadline between checking the end of the stream and accessing storage. |
 | Seller lookups | 64 concurrent, 250 ms default | Degrade to a missing name instead of queuing. Set `IDENTITY_TIMEOUT` to a positive Go duration, capped at two seconds. |
 
 The seven write slots normally leave three connections for reads. Canceled transactions may still be rolling back. The pool has no strict read reservation. Check pool waits, locks and tail latency during load tests. A deadline cannot undo a commit already sent to PostgreSQL.
 
 Manual publication time is recorded in the transaction after inserting the ad. A delayed commit shortens the interval from visibility to expiry. For example, an event recorded at noon and visible at 12:02 expires at noon the next day. Confirm these semantics before rollout. A requirement based on visibility would need a different clock and recovery design.
 
-`GET /health` is liveness only. Check database access and schema readiness separately. Drain traffic before shutdown. The server allows five seconds after a termination signal, shorter than a full POST budget. Monitor `500`, `503`, quota refusals and missing seller names. Optional warnings are rate limited. Keep stderr flowing and restrict access to panic logs. Avoid logging keys, owner headers or payloads.
+`GET /health` is liveness only. Check database access and schema readiness separately. Allow up to 11 seconds for a POST and three seconds for DELETE including verification. The server allows five seconds after a termination signal, shorter than a full POST budget. Monitor `500`, `503`, quota refusals and missing seller names. Optional warnings are rate limited. Keep stderr flowing and restrict access to panic logs. Redact authorization headers, `access_token` query parameters, keys, payloads and `ADS_AUTH_CLIENT_SECRET`.
 
 ## Data retention and deployment
 
 No automatic cleanup runs. After verifying backups, clock sync and outstanding retries, an operator can run [receipt cleanup](internal/cmd/ads-api/dao/postgres/expire_receipts.sql) with imports paused and [publication cleanup](internal/cmd/ads-api/dao/postgres/expire_manual_publications.sql) separately. Each pass removes at most 500 unlocked rows. Receipts must be intact and older than 192 hours. Publication events must be older than 48 hours. Review retention and erasure requirements before scheduling either.
 
-Compose uses local credentials. For production use verified identity, separate import permission, least-privilege database access, TLS and managed secrets. Size ingress limits for slow uploads. The list endpoint is unbounded. Agree on a stable cursor, page size and literal versus pattern matching with clients before changing it. A silent limit could hide ads from existing consumers.
+Compose uses local credentials. For production use least-privilege database access, TLS and managed secrets. Size ingress limits for slow uploads. The list endpoint is unbounded. Agree on a stable cursor, page size and literal versus pattern matching with clients before changing it. A silent limit could hide ads from existing consumers.
+
+## Issuer requirements
+
+Use a different trusted issuer for each environment. The API makes a
+direct [OAuth introspection](https://www.rfc-editor.org/rfc/rfc7662)
+form POST with client HTTP Basic authentication. Allow direct egress and
+install trusted roots. Each check opens a fresh HTTP/1.1 connection with
+TLS 1.2 or later. No proxy, redirects, cookies, compression, automatic
+retries or cached verdicts. Allow for a handshake on every write.
+
+Require HTTP/1.1 `200` with a positive fixed `Content-Length`, a single
+`application/json` content type, optional UTF-8 charset and no content
+encoding. Chunked replies are incompatible. The response head, including
+informational replies, and body each have a separate 16 KiB limit.
+This profile requires more than the basic introspection standard.
+
+- Return one UTF-8 JSON object with boolean `active`. Inactive means
+  refusal. Missing `active`, duplicate top-level keys, case variants of
+  protected names and wrongly typed active claims make the reply unusable.
+- For active grants, `iss` must match exactly and `aud` must equal
+  `ads-api` or include it in a string array. Require `token_type` Bearer
+  and a stable, nonzero, lowercase hyphenated UUID in `sub`.
+- Supply integer Unix seconds for `exp` and optional `nbf`. Verification
+  must finish before expiry and at or after the start time, without skew
+  allowance. Keep clock differences below one second and monitor drift.
+- Use space-separated, case-sensitive OAuth `scope` values. Missing or
+  empty scope gives `403`. Invalid syntax or a non-string gives `503`.
+- Issue user access tokens only. If present, `token_use` must be `access`
+  or `access_token`. A `client_credentials` grant or `cnf` object is
+  refused. Identity must exclude service, refresh, ID and proof-bound
+  tokens even when these optional fields are absent.
+
+Missing identity evidence can cause `401`. An unusable response can
+cause `503` even when the provider reports success. Verification shares
+16 slots across writes per process. It has a one-second budget before
+a separate ten seconds for POST or two seconds for DELETE. Earlier caller deadlines win.
+A revocation affects future checks. An admitted write can still complete.
+
+## Operating authenticated writes
+
+The API samples warnings for unavailable or timed-out verification,
+invalid replies and full verification capacity. Each category allows
+one pending warning and waits a minute after it finishes. Warnings can
+be dropped. A timeout can reflect the caller's shorter deadline. Keep
+read readiness independent of the issuer and probe writes separately.
+
+Before enabling production writes, complete these checks.
+
+1. Identity must verify the issuer profile in staging, including the
+   token size, subject stability, entitlements and credential rotation.
+   Agree and test revocation on every replica, targeting five seconds
+   from acknowledgement. Use a trusted, protocol-compliant issuer.
+2. Platform must protect every hop with TLS or an isolated protected
+   link behind TLS termination. Strip untrusted identity headers, reject
+   ambiguous framing, redact headers, URLs and request data in all logs,
+   and test timeouts, upload limits, rate limits and overload protection.
+   Agree capacity and read p95, p99 and error budgets under representative
+   load, including issuer loss and recovery.
+3. Ads must add aggregate metrics distinguishing connection failures,
+   timeouts, invalid replies, verifier saturation and write limits.
+   Platform and Identity must validate alerts against controlled failures,
+   including healthy provider responses with unusable grants. Watch
+   unexpected `401`, `403`, `503`, disabled startup and latency changes.
+4. Product and Identity must reconcile legacy ownership, import receipts
+   and quota history before linking accounts. Matching a UUID alone
+   cannot establish who made an old request. Rehearse backup and restore.
+   No new credentials or claims are persisted by Ads. Security and Privacy
+   must decide audit identifiers, access, retention and erasure for
+   imports and deletes. There is no per-client audit trail here.
+
+## Switching clients and rolling back
+
+Ads API version 2.0.0 changes write authorization. It keeps the existing
+paths, `price_cents` and OpenAPI 3.0.3 format. The separate [price proposal](price-contract.md)
+does not change these routes. Coordinate minimum versions and a scheduled
+write freeze with Web, Mobile, Product and Operations. Require upgrades
+before reopening. Never send bearer traffic to old servers.
+
+Drain traffic for at least 11 seconds before SIGTERM and verify all
+transactions and driver cleanup have finished. Five seconds of shutdown
+grace cannot guarantee this. Isolate all legacy writers and resolve
+uncertain outcomes. Keep normal traffic fenced during verification.
+
+With Operations approval, use a designated test account through every
+ingress and deployment group. Record the origin HTTP version without
+credentials. Replay one keyed import and check ordered IDs, owner and
+one stored copy. Create an ad, confirm another owner gets `404` and the
+ad remains, then delete as the owner and verify `204` followed by `404`
+on detail. Clean up the test data and account for the manual slot.
+Schedule creation outside the upgrade pause.
+
+Stop on a downgrade, missing protocol evidence, unexpected status, wrong
+owner or state, suspected issuer compromise, data exposure or unusual
+error rates or latency. Block writes, retain reads and investigate.
+To roll back, clear all four settings and recreate the enforcing Ads
+service. Check the startup warning and a write refusal. Keep legacy
+writers isolated. Correct the cause and repeat the checks before reopening.

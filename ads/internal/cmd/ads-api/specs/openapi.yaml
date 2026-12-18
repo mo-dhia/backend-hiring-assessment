@@ -4,14 +4,30 @@ info:
   title: Ads API
   description: |
     Browse, create, import and delete classified ads.
+    Use HTTP/1.1 or later for writes, including the proxy hop to the API.
+    These responses describe requests that reach the application. A proxy
+    or the HTTP parser can reject malformed messages earlier and send its
+    own error body, for example a plain-text 400 for conflicting lengths.
+    HTTP/1.0 reads close the connection after one response. The application
+    rejects HTTP/1.0 POST and DELETE with 400 before routing or authorization.
     Send GET, HEAD and DELETE without a request body. On HTTP/1 the server
     closes the connection after replying if it leaves a body unread.
     This includes writes rejected before the upload finishes.
-  version: "1.7.0"
+    Reads are public. Use one Authorization header with a bearer access token
+    for writes. Raw user IDs no longer authorize writes. The API checks each
+    token with the configured issuer within one second. It checks permission
+    before reading uploads, matching owners or retrieving prior import results.
+    Never put credentials in a URL. On supported connections, access_token
+    query parameters give 400 on writes before routing. GET and HEAD discard
+    the containing query field before routing, including on redirects.
+    Authentication errors have empty bodies and Cache-Control: no-store.
+    Retry-After is a minimum delay. Stop retrying persistent failures.
+    This version changes authorization on existing paths. It keeps price_cents.
+  version: "2.0.0"
 
 servers:
   - url: http://localhost:8080
-    description: Local development server
+    description: Local, read-only by default. Use only synthetic tokens on this HTTP test server.
 
 paths:
   /health:
@@ -72,7 +88,8 @@ paths:
       summary: Create an ad
       operationId: createAd
       description: |
-        Supply the owner's UUID in Authorization. Send one JSON object, up to
+        Requires `ads:write`. The verified subject owns the ad.
+        After verification, send one JSON object, up to
         1 MiB including whitespace, within 10 seconds. All three fields are
         required. With zero cents, supply a nonblank title or photo. Null and NUL
         characters are invalid. Omit Idempotency-Key and disable automatic
@@ -88,7 +105,7 @@ paths:
         was published. Check the outcome before sending it again.
       tags: [ads]
       security:
-        - userID: []
+        - bearerAuth: []
       requestBody:
         required: true
         content:
@@ -103,9 +120,28 @@ paths:
               schema:
                 $ref: "#/components/schemas/CreateAdResponse"
         "400":
-          description: Invalid UUID, malformed input, missing or unknown field, or invalid value.
+          description: |
+            The application rejects HTTP/1.0 before authorization. On supported
+            versions check the token format, syntax, required fields and values.
+            Unknown fields are invalid.
+            A malformed or repeated credential or a query token also gives 400.
+          headers:
+            WWW-Authenticate:
+              $ref: "#/components/headers/InvalidRequest"
+            Cache-Control:
+              $ref: "#/components/headers/AuthNoStore"
         "401":
-          description: Missing or blank Authorization header.
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: The token lacks ads:write permission.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+            WWW-Authenticate:
+              required: true
+              schema:
+                type: string
+                enum: ['Bearer realm="ads-api", error="insufficient_scope", scope="ads:write"']
         "408":
           description: The upload did not finish in time.
         "413":
@@ -124,11 +160,13 @@ paths:
         "500":
           description: Storage or clock failure. A commit may have succeeded.
         "503":
-          description: Manual posting is paused, capacity is full, a lock was unavailable or the pre-commit deadline expired.
+          description: Verification is disabled or unavailable, posting is paused, capacity is full, a lock was unavailable or the pre-commit deadline expired.
           headers:
+            Cache-Control:
+              $ref: "#/components/headers/AuthNoStore"
             Retry-After:
               required: true
-              description: One second for transient failures or the remaining upgrade pause rounded up in seconds.
+              description: One second for verification or storage failures, or the remaining upgrade pause rounded up in seconds.
               schema:
                 type: integer
                 format: int64
@@ -141,11 +179,11 @@ paths:
       operationId: importAds
       tags: [ads]
       security:
-        - userID: []
+        - bearerAuth: []
       description: |
-        Put the owner's UUID in Authorization. The sample trims the header
-        and checks for a nonblank value before decoding the body. It trusts
-        that value for every ad without checking the caller's identity.
+        Requires `ads:import` even on empty batches and replays.
+        Every ad uses the verified subject. A replacement token must
+        grant the same permission to the same owner to replay a key.
 
         Send one JSON object with Content-Type application/json. The handler
         accepts JSON regardless of Content-Type. Send at most 1 MiB including
@@ -158,12 +196,12 @@ paths:
         in one transaction. Upload and storage share a 10-second deadline.
         At most eight uploads and two database operations can run concurrently
         for imports per API process. An overloaded server can reject the request
-        before reading it. All errors have empty bodies.
+        before reading it. Application errors have empty bodies.
         A lost reply or commit error can leave a completed batch in storage.
         Without a key, reconcile before resubmitting to avoid duplicates.
-        The API checks the caller header, capacity, key and declared size
-        in that order. A matching historical receipt still replays before
-        the blank-ad check.
+        On supported HTTP versions the API checks authorization, capacity,
+        key and declared size in that order. A matching historical receipt
+        still replays before the blank-ad check.
       parameters:
         - in: header
           name: Idempotency-Key
@@ -197,7 +235,7 @@ paths:
         "201":
           description: |
             IDs in request order, including on replay. Empty batches return
-            an empty array. Every batch requires a valid owner UUID.
+            an empty array.
           content:
             application/json:
               schema:
@@ -206,12 +244,29 @@ paths:
                 ids: [1, 2]
         "400":
           description: |
-            Invalid or trailing input, unknown fields, embedded NUL, an
-            invalid value, a repeated or invalid key, or an invalid owner
-            UUID. New batches cannot contain blank ads.
+            The application rejects HTTP/1.0 before authorization, including
+            replays. Otherwise check for invalid or trailing input, unknown
+            fields, embedded NUL, invalid values, a repeated or invalid key,
+            or an invalid credential format. New batches cannot contain blank ads.
             No ads were saved. The response has no body.
+            A malformed or repeated credential or a query token also gives 400.
+          headers:
+            WWW-Authenticate:
+              $ref: "#/components/headers/InvalidRequest"
+            Cache-Control:
+              $ref: "#/components/headers/AuthNoStore"
         "401":
-          description: The Authorization header is missing or blank. The response has no body.
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: The token lacks ads:import permission.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+            WWW-Authenticate:
+              required: true
+              schema:
+                type: string
+                enum: ['Bearer realm="ads-api", error="insufficient_scope", scope="ads:import"']
         "408":
           description: The upload did not finish in time.
         "409":
@@ -221,9 +276,12 @@ paths:
         "500":
           description: A storage error occurred. The commit outcome may be unknown.
         "503":
-          description: Import capacity is full, the pre-commit deadline expired or a lock was unavailable.
+          description: Verification is disabled or unavailable, import capacity is full, the pre-commit deadline expired or a lock was unavailable.
           headers:
+            Cache-Control:
+              $ref: "#/components/headers/AuthNoStore"
             Retry-After:
+              required: true
               description: Wait at least one second.
               schema:
                 type: integer
@@ -280,49 +338,101 @@ paths:
       operationId: deleteAd
       tags: [ads]
       security:
-        - userID: []
+        - bearerAuth: []
       description: |
-        Supply the owner's UUID in the Authorization header, as for ad creation.
-        The service checks for a nonblank header before parsing the ad ID.
-        The request needs no body. Query parameters and body fields cannot
-        override the caller.
+        Requires `ads:write` for the owner of the ad.
+        On supported connections the API checks the caller before the body
+        and the ad ID.
+        Send no body or transfer coding, even for an empty upload.
+        Omit Content-Length or send a single 0. Query parameters cannot
+        override the caller. After the caller check the operation has two
+        seconds, subject to any earlier request deadline. Application responses
+        are empty. The HTTP parser can reject malformed framing before routing
+        with its own error body.
 
         Deletion is permanent. Success returns an empty 204. A retry returns
         404 because the ad no longer matches. A 404 can also mean a different
         owner, so clients cannot infer that the ad is absent for everyone.
-
-        This sample trusts the supplied UUID. Anyone with direct access can use
-        the owner ID from a public ad to impersonate that owner. In production,
-        authenticate the caller upstream, replace the header with the verified
-        user ID and block direct access to the API.
       responses:
         "204":
           description: The ad was deleted. The response has no body.
         "400":
-          description: The ad ID is not a signed 64-bit integer.
-        "401":
-          description: The Authorization header is missing or blank.
-        "404":
-          description: The ad is absent, the caller does not own it, or the caller UUID is invalid.
-        "500":
-          description: Storage error or two-second deadline exceeded. The outcome may be unknown.
-        "503":
-          description: Both delete slots are in use. The request did not reach storage.
+          description: |
+            The application rejects HTTP/1.0 before authorization. Otherwise
+            check the empty body, length declaration and signed 64-bit ID.
+            The application rejects an incomplete body with 400. A client
+            that disconnects or resets the stream may receive no response.
+            A malformed or repeated credential or a query token also gives 400.
           headers:
+            WWW-Authenticate:
+              $ref: "#/components/headers/InvalidRequest"
+            Cache-Control:
+              $ref: "#/components/headers/AuthNoStore"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: The token lacks ads:write permission.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+            WWW-Authenticate:
+              required: true
+              schema:
+                type: string
+                enum: ['Bearer realm="ads-api", error="insufficient_scope", scope="ads:write"']
+        "404":
+          description: The ad is absent or belongs to someone else.
+        "500":
+          description: |
+            The request expired or was canceled after validation, or a server
+            error occurred. The delete may have completed.
+            After a 500 or a lost response, check the ad before retrying.
+            The service sends no Retry-After header.
+        "503":
+          description: Verification is disabled or unavailable, or both delete slots are in use. Storage was not called.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/AuthNoStore"
             Retry-After:
               required: true
-              description: Seconds to wait before retrying.
+              description: Wait at least one second.
               schema:
                 type: integer
                 enum: [1]
 
 components:
   securitySchemes:
-    userID:
-      type: apiKey
-      in: header
-      name: Authorization
-      description: This sample trusts the caller's user ID in the Authorization header. It does not verify a token.
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Supply one bearer access token (1 to 4096 bytes). Never submit a user ID.
+  headers:
+    NoStore:
+      required: true
+      schema:
+        type: string
+        enum: [no-store]
+    AuthNoStore:
+      description: Sent for authentication rejections only.
+      schema:
+        type: string
+        enum: [no-store]
+    InvalidRequest:
+      description: Sent for a malformed bearer credential, repeated or combined credentials (including mixed schemes), or an access_token query parameter.
+      schema:
+        type: string
+        enum: ['Bearer realm="ads-api", error="invalid_request"']
+  responses:
+    Unauthorized:
+      description: Supply a bearer token. Renew an invalid, expired or revoked token.
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/NoStore"
+        WWW-Authenticate:
+          required: true
+          schema:
+            type: string
+            enum: ['Bearer realm="ads-api"', 'Bearer realm="ads-api", error="invalid_token"']
 
   schemas:
     Ad:

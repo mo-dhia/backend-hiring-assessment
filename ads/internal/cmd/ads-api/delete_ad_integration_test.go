@@ -1,14 +1,20 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
+	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +27,7 @@ import (
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/domain"
 	adshttp "github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/http"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/usecase"
+	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/common/model"
 	mockusers "github.mpi-internal.com/leboncoin/backend-hiring-assessment/users/pkg/mock"
 )
 
@@ -29,9 +36,18 @@ func TestDeleteAdByIDPostgres(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	store, _ := newDeleteTestStore(t, ctx, cfg)
-	router := adshttp.NewRouter(adshttp.Usecases{
-		DeleteAd: usecase.NewDeleteAdByIDFunc(store),
-		GetAd:    usecase.NewGetAdByIDFunc(store, mockusers.New(t), slog.Default()),
+	var calls, verifications atomic.Int32
+	verify := func(ctx context.Context, token string) (model.UserID, string, error) {
+		verifications.Add(1)
+		return fixtureIdentity(ctx, token)
+	}
+	deleteAd := usecase.NewDeleteAdByIDFunc(store)
+	router := adshttp.NewRouter(verify, adshttp.Usecases{
+		DeleteAd: func(ctx context.Context, id domain.AdID, user domain.UserID) error {
+			calls.Add(1)
+			return deleteAd(ctx, id, user)
+		},
+		GetAd: usecase.NewGetAdByIDFunc(store, mockusers.New(t), slog.Default()),
 	})
 	const owner = "aaaaaaaa-0000-0000-0000-000000000001"
 	const other = "bbbbbbbb-0000-0000-0000-000000000002"
@@ -41,7 +57,7 @@ func TestDeleteAdByIDPostgres(t *testing.T) {
 	request := func(method, path, caller string) int {
 		req := httptest.NewRequestWithContext(ctx, method, path, nil)
 		if caller != "" {
-			req.Header.Set("Authorization", caller)
+			req.Header.Set("Authorization", fixtureHeader(caller))
 		}
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
@@ -63,6 +79,40 @@ func TestDeleteAdByIDPostgres(t *testing.T) {
 	require.Len(t, want, 3)
 	require.Contains(t, want, targetID)
 
+	t.Run("http10", func(t *testing.T) {
+		s := httptest.NewServer(router)
+		defer s.Close()
+		auth := "Authorization: " + fixtureHeader(owner) + "\r\n"
+		for _, headers := range []string{
+			auth + "Transfer-Encoding: chunked\r\n",
+			auth + "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n",
+			auth, "", auth + "Content-Length: 42\r\n",
+		} {
+			partial := ""
+			if strings.Contains(headers, "Length: 42") {
+				partial = "{"
+			}
+			rejectLegacyWrite(t, s.Listener.Addr().String(), "DELETE", target, headers, partial)
+			require.Zero(t, verifications.Load())
+			require.Zero(t, calls.Load())
+			require.Equal(t, want, snapshot())
+		}
+		for _, path := range []string{"/" + target, "/other", "/health"} {
+			rejectLegacyWrite(t, s.Listener.Addr().String(), "DELETE", path, auth, "")
+			require.Zero(t, verifications.Load())
+			require.Zero(t, calls.Load())
+			require.Equal(t, want, snapshot())
+		}
+	})
+	req := httptest.NewRequestWithContext(ctx, "DELETE", target, strings.NewReader("{}"))
+	req.Header.Set("Authorization", fixtureHeader(owner))
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Empty(t, rec.Body.Bytes())
+	require.Zero(t, calls.Load())
+	require.Equal(t, want, snapshot())
+
 	require.Equal(t, http.StatusUnauthorized, request(http.MethodDelete, target, ""))
 	require.Equal(t, http.StatusNotFound, request(http.MethodDelete, target+"?user_id="+owner, other))
 	require.Equal(t, http.StatusNotFound, request(http.MethodDelete, target, "\xff"))
@@ -78,6 +128,31 @@ func TestDeleteAdByIDPostgres(t *testing.T) {
 	assert.Equal(t, http.StatusNoContent, request(http.MethodDelete, "/ads/2", "bbbbbbbb000000000000000000000002"))
 	delete(want, 2)
 	assert.Equal(t, want, snapshot())
+}
+
+// Observe both the explicit close and socket EOF while the peer is
+// still connected, even when it has only sent part of the declared body.
+func rejectLegacyWrite(t *testing.T, addr, method, target, headers, payload string) {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", addr, time.Second)
+	require.NoError(t, err)
+	defer c.Close()
+	require.NoError(t, c.SetDeadline(time.Now().Add(time.Second)))
+	_, err = fmt.Fprintf(c, "%s %s HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\n%s\r\n%s", method, target, headers, payload)
+	require.NoError(t, err)
+	raw, err := io.ReadAll(c)
+	require.NoError(t, err, "waiting for %s %s response and closure", method, target)
+	require.Contains(t, string(raw), "\r\nConnection: close\r\n")
+	resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(raw)), nil)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	for _, name := range []string{"WWW-Authenticate", "Location", "Retry-After", "Cache-Control"} {
+		require.Empty(t, resp.Header.Values(name))
+	}
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Empty(t, body)
 }
 
 func TestConcurrentDeleteAdByIDPostgres(t *testing.T) {
@@ -96,7 +171,7 @@ func TestConcurrentDeleteAdByIDPostgres(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			store, control := newDeleteTestStore(t, ctx, cfg)
-			router := adshttp.NewRouter(adshttp.Usecases{DeleteAd: usecase.NewDeleteAdByIDFunc(store)})
+			router := adshttp.NewRouter(fixtureIdentity, adshttp.Usecases{DeleteAd: usecase.NewDeleteAdByIDFunc(store)})
 
 			// The previous owner is visible to readers until this writer commits.
 			tx, err := control.Begin(ctx)
@@ -118,7 +193,7 @@ func TestConcurrentDeleteAdByIDPostgres(t *testing.T) {
 			for range 2 {
 				requests.Go(func() {
 					req := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/ads/1", nil)
-					req.Header.Set("Authorization", strings.ToUpper(owner))
+					req.Header.Set("Authorization", fixtureHeader(strings.ToUpper(owner)))
 					rec := httptest.NewRecorder()
 					router.ServeHTTP(rec, req)
 					results <- rec.Code

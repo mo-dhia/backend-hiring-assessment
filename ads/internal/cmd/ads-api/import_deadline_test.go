@@ -33,7 +33,7 @@ func TestImportSharedDeadlinePostgres(t *testing.T) {
 	defer c.Close()
 	start := time.Now()
 	require.NoError(t, c.SetDeadline(start.Add(14*time.Second)))
-	_, err = fmt.Fprintf(c, "POST /ads/import HTTP/1.1\r\nHost: localhost\r\nAuthorization: %s\r\nIdempotency-Key: slow\r\nExpect: 100-continue\r\nContent-Length: %d\r\n\r\n{", batchOwner, len(batchJSON))
+	_, err = fmt.Fprintf(c, "POST /ads/import HTTP/1.1\r\nHost: localhost\r\nAuthorization: %s\r\nIdempotency-Key: slow\r\nExpect: 100-continue\r\nContent-Length: %d\r\n\r\n{", fixtureHeader(batchOwner), len(batchJSON))
 	require.NoError(t, err)
 	reader := bufio.NewReader(c)
 	interim, err := http.ReadResponse(reader, nil)
@@ -169,7 +169,7 @@ func TestImportLostCommitPostgres(t *testing.T) {
 	f.checkBatch(ids)
 	f.checkReceipt("lost", ids)
 	saved := f.snapshot()
-	f.router = Config{}.router(f.pool(f.db.Config().Copy()))
+	f.router = Config{}.router(fixtureIdentity, f.pool(f.db.Config().Copy()))
 	f.replay("lost", batchJSON, ids)
 	f.submit("lost", "{}", 409)
 	require.Equal(t, saved, f.snapshot())
@@ -227,7 +227,7 @@ func manualLostCommit(f *importFixture) {
 	cfg := f.db.Config().Copy()
 	cfg.Tracer = p
 	cfg.BuildFrontend = func(r io.Reader, w io.Writer) *pgproto3.Frontend { return pgproto3.NewFrontend(hideCommit{r, p}, w) }
-	f.router = Config{}.router(f.pool(cfg))
+	f.router = Config{}.router(fixtureIdentity, f.pool(cfg))
 	ctx, cancel := context.WithTimeout(f.ctx, 2*time.Second)
 	defer cancel()
 	p.deadline, _ = ctx.Deadline()
