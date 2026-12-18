@@ -20,15 +20,19 @@ type Usecases struct {
 // pattern as a registered route, but it won't have this handler type.
 type upload struct{ http.Handler }
 
+const realm = "ads-api"
+
 // NewRouter wires the routes of the API.
-func NewRouter(usecases Usecases) http.Handler {
+func NewRouter(verify middleware.VerifyToken, usecases Usecases) http.Handler {
 	mux := http.NewServeMux()
+	write := middleware.RequireAuth(verify, realm, "ads:write")
+	batch := middleware.RequireAuth(verify, realm, "ads:import")
 
 	mux.Handle("GET /ads", handlerListAds(usecases.ListAds))
 	mux.Handle("GET /ads/{adID}", handlerGetAd(usecases.GetAd))
-	mux.Handle("DELETE /ads/{adID}", middleware.RequireAuth(handlerDeleteAd(usecases.DeleteAd)))
-	mux.Handle("POST /ads", upload{middleware.RequireAuth(handlerCreateAd(usecases.CreateAd))})
-	mux.Handle("POST /ads/import", upload{middleware.RequireAuth(handlerImportAds(usecases.ImportAds))})
+	mux.Handle("DELETE /ads/{adID}", write(handlerDeleteAd(usecases.DeleteAd)))
+	mux.Handle("POST /ads", upload{write(handlerCreateAd(usecases.CreateAd))})
+	mux.Handle("POST /ads/import", upload{batch(handlerImportAds(usecases.ImportAds))})
 
 	mux.HandleFunc("GET /health", func(rw http.ResponseWriter, _ *http.Request) {
 		rw.WriteHeader(http.StatusOK)
@@ -43,7 +47,15 @@ func NewRouter(usecases Usecases) http.Handler {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-		} else if r.ProtoMajor == 1 && (r.ContentLength != 0 || len(r.TransferEncoding) != 0) {
+		}
+		// The mux can redirect before a route handler sees the request.
+		clean := withoutQueryToken(r)
+		if clean == nil {
+			middleware.RejectTokenRequest(w, r, realm)
+			return
+		}
+		r = clean
+		if r.ProtoMajor == 1 && (r.ContentLength != 0 || len(r.TransferEncoding) != 0) {
 			if !readsUpload(mux, r) {
 				middleware.CloseUnreadBody(w, r)
 			}

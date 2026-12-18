@@ -40,12 +40,12 @@ func TestDeleteRequestBody(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		r := httptest.NewRequestWithContext(ctx, "DELETE", "/ads/1", nil)
-		r.Header.Set("Authorization", testOwner)
+		r.Header.Set("Authorization", fixtureBearer)
 		r.ProtoMajor = 2
 		r.Body = cancelAtEOF{cancel}
 		w := &deleteRecorder{ResponseRecorder: httptest.NewRecorder()}
 		calls := 0
-		NewRouter(Usecases{DeleteAd: func(context.Context, domain.AdID, domain.UserID) error { calls++; return nil }}).ServeHTTP(w, r)
+		NewRouter(verifyFixture, Usecases{DeleteAd: func(context.Context, domain.AdID, domain.UserID) error { calls++; return nil }}).ServeHTTP(w, r)
 		require.Equal(t, http.StatusInternalServerError, w.Code)
 		require.Empty(t, w.Header().Values("Retry-After"))
 		require.Empty(t, w.Header().Values("WWW-Authenticate"))
@@ -82,14 +82,14 @@ func TestDeleteRequestBody(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
-			router := NewRouter(Usecases{DeleteAd: func(context.Context, domain.AdID, domain.UserID) error {
+			router := NewRouter(verifyFixture, Usecases{DeleteAd: func(context.Context, domain.AdID, domain.UserID) error {
 				calls++
 				return nil
 			}})
 			r := httptest.NewRequest("DELETE", "/ads/1", nil)
 			r.ProtoMajor = 2
 			r.Body = io.NopCloser(strings.NewReader(""))
-			r.Header.Set("Authorization", testOwner)
+			r.Header.Set("Authorization", fixtureBearer)
 			if tc.lengths != nil {
 				r.Header["Content-Length"] = tc.lengths
 			}
@@ -140,7 +140,7 @@ func (b observedStream) Read(p []byte) (int, error) {
 // boundary. The stream, reset and read deadline still use real HTTP/2.
 func testDeleteStreams(t *testing.T) {
 	var calls atomic.Int32
-	router := NewRouter(Usecases{DeleteAd: func(context.Context, domain.AdID, domain.UserID) error {
+	router := NewRouter(verifyFixture, Usecases{DeleteAd: func(context.Context, domain.AdID, domain.UserID) error {
 		calls.Add(1)
 		return nil
 	}})
@@ -191,7 +191,7 @@ func testDeleteStreams(t *testing.T) {
 		}
 		req, err := http.NewRequestWithContext(ctx, "DELETE", s.URL+"/ads/1?case="+name, body)
 		require.NoError(t, err)
-		req.Header.Set("Authorization", testOwner)
+		req.Header.Set("Authorization", fixtureBearer)
 		before := calls.Load()
 		type result struct {
 			resp *http.Response
@@ -268,14 +268,14 @@ func testDeleteStreams(t *testing.T) {
 func testDeleteBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		deadlines := make(chan time.Time, 3)
-		router := NewRouter(Usecases{DeleteAd: func(ctx context.Context, _ domain.AdID, _ domain.UserID) error {
+		router := NewRouter(verifyFixture, Usecases{DeleteAd: func(ctx context.Context, _ domain.AdID, _ domain.UserID) error {
 			end, _ := ctx.Deadline()
 			deadlines <- end
 			return nil
 		}})
 		serve := func(ctx context.Context, body io.ReadCloser) *deleteRecorder {
 			r := httptest.NewRequestWithContext(ctx, "DELETE", "/ads/1", nil)
-			r.Header.Set("Authorization", testOwner)
+			r.Header.Set("Authorization", fixtureBearer)
 			r.ProtoMajor = 2
 			r.Body = body
 			w := &deleteRecorder{ResponseRecorder: httptest.NewRecorder()}
@@ -294,10 +294,21 @@ func testDeleteBudget(t *testing.T) {
 			go func() { done <- serve(ctx, reader) }()
 		}
 		synctest.Wait()
-		busy := serve(t.Context(), io.NopCloser(strings.NewReader("")))
+		attempt, stop := context.WithCancel(t.Context())
+		defer stop()
+		busy := serve(attempt, cancelAtEOF{stop})
+		require.NoError(t, attempt.Err(), "an excess request must not read the stream")
 		require.Equal(t, 503, busy.Code)
 		require.Equal(t, "1", busy.Header().Get("Retry-After"))
 		require.Empty(t, busy.deadlines)
+		require.Empty(t, busy.Header().Values("Cache-Control"))
+		require.Empty(t, busy.Header().Values("WWW-Authenticate"))
+		malformed := httptest.NewRequest("DELETE", "/ads/1", strings.NewReader("x"))
+		malformed.Header.Set("Authorization", fixtureBearer)
+		rejected := httptest.NewRecorder()
+		router.ServeHTTP(rejected, malformed)
+		require.Equal(t, 400, rejected.Code)
+		require.Equal(t, "close", rejected.Header().Get("Connection"))
 		require.Empty(t, deadlines)
 
 		time.Sleep(250 * time.Millisecond)
@@ -308,7 +319,15 @@ func testDeleteBudget(t *testing.T) {
 			end := start.Add(time.Duration(i+1) * time.Second)
 			require.Equal(t, []time.Time{end, {}}, w.deadlines)
 			require.Equal(t, end, <-deadlines)
+			if i == 0 {
+				// With one stream still open, cancellation must release the other slot.
+				ctx, cancel := context.WithCancel(t.Context())
+				require.Equal(t, 500, serve(ctx, cancelAtEOF{cancel}).Code)
+				require.ErrorIs(t, ctx.Err(), context.Canceled)
+				require.Empty(t, deadlines)
+				require.Equal(t, 204, serve(t.Context(), http.NoBody).Code)
+				<-deadlines
+			}
 		}
-		require.Equal(t, 204, serve(t.Context(), http.NoBody).Code)
 	})
 }

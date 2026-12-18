@@ -11,7 +11,8 @@ if grep -E '^[[:space:]]*--- SKIP:' "$log"; then
 fi
 
 # Guard the database entry points. Go reports packages with no tests as success.
-for suite in GetAdByID DeleteAdByID ConcurrentDeleteAdByID DeleteCapacity PriceFilters ImportAds ManualQuota ManualQuotaStore; do
+for suite in GetAdByID DeleteAdByID ConcurrentDeleteAdByID DeleteCapacity PriceFilters ImportAds ManualQuota ManualQuotaStore \
+  AuthenticatedWrites VerificationShutdown; do
   grep -q "^--- PASS: Test${suite}Postgres " "$log" || {
     echo "Missing PostgreSQL suite for $suite" >&2
     exit 1
@@ -19,7 +20,8 @@ for suite in GetAdByID DeleteAdByID ConcurrentDeleteAdByID DeleteCapacity PriceF
 done
 
 # Check the write protocol and issuer boundaries.
-for suite in VerifierConfig Introspect IntrospectHTTPS IntrospectCapacity DeleteRequestBody EarlyWriteRejection; do
+for suite in VerifierConfig Introspect IntrospectHTTPS IntrospectCapacity DeleteRequestBody EarlyWriteRejection \
+  RequireAuth WriteAuthorization AuthConfig AuthDiagnostics; do
   grep -q "^--- PASS: Test$suite " "$log" || {
     echo "Missing write suite for $suite" >&2
     exit 1

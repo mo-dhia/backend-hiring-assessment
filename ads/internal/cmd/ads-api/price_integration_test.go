@@ -18,7 +18,7 @@ func TestPriceFiltersPostgres(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	store, db := newDeleteTestStore(t, ctx, deleteTestConfig(t))
-	router := Config{}.router(store)
+	router := Config{}.router(fixtureIdentity, store)
 	const owner = "aaaaaaaa-0000-0000-0000-000000000001"
 	const large = 1<<53 + 1
 	prices := []int64{math.MinInt64, math.MinInt32 - 1, math.MinInt32, -1, 0, 1, math.MaxInt32, math.MaxInt32 + 1, large, math.MaxInt64}
@@ -83,7 +83,7 @@ func TestPriceContractPostgres(t *testing.T) {
 	manual := func(body string, status int) []byte {
 		t.Helper()
 		req := httptest.NewRequestWithContext(f.ctx, "POST", "/ads", strings.NewReader(body))
-		req.Header.Set("Authorization", f.owner)
+		req.Header.Set("Authorization", fixtureHeader(f.owner))
 		w := httptest.NewRecorder()
 		f.router.ServeHTTP(w, req)
 		require.Equal(t, status, w.Code, body)

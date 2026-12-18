@@ -40,7 +40,7 @@ func preMigration(t *testing.T) *importFixture {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	t.Cleanup(cancel)
 	store, conn := newDeleteTestStore(t, ctx, deleteTestConfig(t))
-	f := &importFixture{owner: batchOwner, t: t, ctx: ctx, db: conn, router: Config{}.router(store)}
+	f := &importFixture{owner: batchOwner, t: t, ctx: ctx, db: conn, router: Config{}.router(fixtureIdentity, store)}
 	f.exec("ALTER SEQUENCE ads_id_seq RESTART WITH 9007199254740993")
 	return f
 }
@@ -93,7 +93,7 @@ func (f *importFixture) snapshot() string {
 
 func postBatch(ctx context.Context, h http.Handler, owner, key, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequestWithContext(ctx, "POST", "/ads/import", strings.NewReader(body))
-	req.Header.Set("Authorization", owner)
+	req.Header.Set("Authorization", fixtureHeader(owner))
 	if key != "" {
 		req.Header.Set("Idempotency-Key", key)
 	}
@@ -191,7 +191,7 @@ func TestImportAdsPostgres(t *testing.T) {
 		f := setupManual(t)
 		for _, owner := range []string{"invalid", f.owner} {
 			req := httptest.NewRequestWithContext(f.ctx, "POST", "/ads", strings.NewReader(`{"title":"one","price_cents":-9223372036854775808,"photo_url":"p"}`))
-			req.Header.Set("Authorization", owner)
+			req.Header.Set("Authorization", fixtureHeader(owner))
 			w := httptest.NewRecorder()
 			f.router.ServeHTTP(w, req)
 			if owner == "invalid" {
@@ -344,7 +344,7 @@ func testKeyedImport(t *testing.T) {
 	saved := f.snapshot()
 	other := f.db.Config().Copy()
 	other.RuntimeParams["timezone"] = "Asia/Tokyo"
-	replay := postBatch(f.ctx, Config{}.router(f.pool(other)), "{AAAAAAAA000000000000000000000001}", "batch", `{"ads":[{"price_cents":9007199254740993,"Title":"bike","photo_url":"photo"},{"title":"desk","price_cents":-1,"photo_url":""}]}`)
+	replay := postBatch(f.ctx, Config{}.router(fixtureIdentity, f.pool(other)), "{AAAAAAAA000000000000000000000001}", "batch", `{"ads":[{"price_cents":9007199254740993,"Title":"bike","photo_url":"photo"},{"title":"desk","price_cents":-1,"photo_url":""}]}`)
 	require.Equal(t, ids, resultIDs(t, replay, 201))
 	for _, changed := range []string{"null", `{"ads":[{}]}`, strings.Replace(batchJSON, "bike", "hike", 1), strings.Replace(batchJSON, "photo\"", "other\"", 1), strings.Replace(batchJSON, "993", "992", 1), `{"ads":[{"title":"desk","price_cents":-1},{"title":"bike","price_cents":9007199254740993,"photo_url":"photo"}]}`} {
 		f.submit("batch", changed, 409)
@@ -370,7 +370,7 @@ func testKeyedImport(t *testing.T) {
 	require.NotEqual(t, ids, resultIDs(t, postBatch(f.ctx, f.router, otherOwner, "batch", batchJSON), 201))
 	f.countReceipts(5)
 	r := httptest.NewRequestWithContext(f.ctx, "DELETE", fmt.Sprintf("/ads/%d", ids[0]), nil)
-	r.Header.Set("Authorization", batchOwner)
+	r.Header.Set("Authorization", fixtureHeader(batchOwner))
 	w := httptest.NewRecorder()
 	f.router.ServeHTTP(w, r)
 	require.Equal(t, 204, w.Code)
@@ -414,7 +414,7 @@ func testRetryWindow(t *testing.T) {
 	}
 
 	maintain(168*time.Hour-time.Minute, 0)
-	f.router = Config{}.router(f.pool(f.db.Config().Copy()))
+	f.router = Config{}.router(fixtureIdentity, f.pool(f.db.Config().Copy()))
 	before := f.snapshot()
 	f.replay(key, batchJSON, ids)
 	f.submit(key, strings.Replace(batchJSON, "993", "992", 1), 409)
@@ -507,7 +507,7 @@ func (l receiptLog) Write(data []byte) (int, error) {
 }
 func (f *importFixture) loggingRouter(cfg *pgx.ConnConfig) (http.Handler, receiptLog) {
 	l := make(receiptLog, 4)
-	return newRouter(f.pool(cfg), nil, slog.New(slog.NewJSONHandler(l, nil))), l
+	return newRouter(fixtureIdentity, f.pool(cfg), nil, slog.New(slog.NewJSONHandler(l, nil))), l
 }
 func TestImportReceiptBindingPostgres(t *testing.T) {
 	f := setupImport(t)
@@ -611,6 +611,17 @@ func testEmptyItem(t *testing.T) {
 			f.submit(key, `{"ads":[{"title":"bike"},`+item+`]}`, 400)
 		}
 	}
+	require.Equal(t, before, f.snapshot())
+	require.Equal(t, seq, f.sequence())
+
+	// Legacy replay still requires a current import grant for the same owner.
+	issuer := newTestIssuer(t, f.owner)
+	f.router = Config{}.router(tokenVerifier(issuer.client(t), slog.Default()), f.pool(f.db.Config().Copy()))
+	verified := &authFixture{importFixture: f, issuer: issuer}
+	verified.batch("manual", "old-empty", `{"ads":[null]}`, 403)
+	require.Equal(t, before, f.snapshot())
+	require.Equal(t, seq, f.sequence())
+	require.Equal(t, []int64{firstGenerated}, verified.batch("importer", "old-empty", `{"ads":[{}]}`, 201))
 	require.Equal(t, before, f.snapshot())
 	require.Equal(t, seq, f.sequence())
 }

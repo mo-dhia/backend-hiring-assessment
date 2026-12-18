@@ -18,7 +18,7 @@ import (
 
 func importRequest(body string) *http.Request {
 	r := httptest.NewRequest("POST", "/ads/import", strings.NewReader(body))
-	r.Header.Set("Authorization", testOwner)
+	r.Header.Set("Authorization", fixtureBearer)
 	return r
 }
 
@@ -39,7 +39,7 @@ func TestHandlerImportAds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
-			router := NewRouter(Usecases{ImportAds: func(_ context.Context, r usecase.ImportAdsRequest) ([]domain.AdID, error) {
+			router := NewRouter(verifyFixture, Usecases{ImportAds: func(_ context.Context, r usecase.ImportAdsRequest) ([]domain.AdID, error) {
 				calls++
 				require.Equal(t, domain.UserID(testOwner), r.OwnerID)
 				require.Equal(t, []domain.AdContent{{Title: "bike"}, {Title: "scooter"}, {Title: "car"}}, r.Ads)
@@ -47,7 +47,7 @@ func TestHandlerImportAds(t *testing.T) {
 			}})
 			w := httptest.NewRecorder()
 			r := importRequest(tc.body)
-			r.Header.Set("Authorization", tc.owner)
+			r.Header.Set("Authorization", fixtureHeader(tc.owner))
 			router.ServeHTTP(w, r)
 			require.Equal(t, tc.status, w.Code)
 			if tc.body == batch {
@@ -67,7 +67,7 @@ func TestHandlerImportAds(t *testing.T) {
 func TestImportAdsBody(t *testing.T) {
 	send := func(input, owner, media string) (*httptest.ResponseRecorder, []domain.AdContent) {
 		var writes []domain.AdContent
-		router := NewRouter(Usecases{ImportAds: func(ctx context.Context, req usecase.ImportAdsRequest) ([]domain.AdID, error) {
+		router := NewRouter(verifyFixture, Usecases{ImportAds: func(ctx context.Context, req usecase.ImportAdsRequest) ([]domain.AdID, error) {
 			require.Equal(t, domain.UserID(testOwner), req.OwnerID)
 			writes = req.Ads
 			ids := make([]domain.AdID, len(writes))
@@ -79,7 +79,7 @@ func TestImportAdsBody(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/ads/import", strings.NewReader(input))
 		// Call the router directly so the HTTP transport cannot trim the header first.
 		if owner != "" {
-			req.Header.Set("Authorization", owner)
+			req.Header.Set("Authorization", fixtureHeader(owner))
 		}
 		if media != "" {
 			req.Header.Set("Content-Type", media)
@@ -114,6 +114,7 @@ func TestImportAdsBody(t *testing.T) {
 		{"null body", testOwner, "null", 201},
 		{"missing array", testOwner, "{}", 201},
 		{"null array", testOwner, `{"ads":null}`, 201},
+		{"empty batch denies inactive token", "inactive", `{"ads":[]}`, 401},
 		{"empty batch needs a valid owner", "invalid", `{"ads":[]}`, 400},
 		{"rejects trailing value", testOwner, `{} {"ads":[{}]}`, 400},
 	} {
@@ -159,7 +160,7 @@ func TestImportLimits(t *testing.T) {
 		r.TransferEncoding = []string{"chunked"}
 		w := httptest.NewRecorder()
 		before := calls
-		middleware.RequireAuth(http.HandlerFunc(h.serve)).ServeHTTP(w, r)
+		middleware.RequireAuth(verifyFixture, realm, "ads:import")(http.HandlerFunc(h.serve)).ServeHTTP(w, r)
 		require.Equal(t, want, w.Code)
 		if want >= 400 {
 			require.Empty(t, w.Body.Bytes())
@@ -209,7 +210,7 @@ func TestImportLimits(t *testing.T) {
 	normal := h.save
 	h.save = func(context.Context, usecase.ImportAdsRequest) ([]domain.AdID, error) { panic("write failed") }
 	require.Panics(t, func() {
-		middleware.RequireAuth(http.HandlerFunc(h.serve)).ServeHTTP(httptest.NewRecorder(), importRequest(one))
+		middleware.RequireAuth(verifyFixture, realm, "ads:import")(http.HandlerFunc(h.serve)).ServeHTTP(httptest.NewRecorder(), importRequest(one))
 	})
 	require.Empty(t, h.writes)
 	require.Empty(t, h.uploads)

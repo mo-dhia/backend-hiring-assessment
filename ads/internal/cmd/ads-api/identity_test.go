@@ -95,7 +95,7 @@ func TestIdentityTimeoutWiring(t *testing.T) {
 				})
 				store := mockdao.New(t)
 				store.On("GetAdByID", mock.Anything, domain.AdID(7)).Return(domain.Ad{ID: 7, UserID: "seller"}, nil).Once()
-				router := cfg.router(store)
+				router := cfg.router(nil, store)
 				ctx := t.Context()
 				if tc.callerLimit > 0 {
 					var cancel context.CancelFunc
