@@ -4,6 +4,12 @@ info:
   title: Ads API
   description: |
     Browse, create, import and delete classified ads.
+    Use HTTP/1.1 or later for writes, including the proxy hop to the API.
+    These responses describe requests that reach the application. A proxy
+    or the HTTP parser can reject malformed messages earlier and send its
+    own error body, for example a plain-text 400 for conflicting lengths.
+    HTTP/1.0 reads close the connection after one response. The application
+    rejects HTTP/1.0 POST and DELETE with 400 before routing or authorization.
     Send GET, HEAD and DELETE without a request body. On HTTP/1 the server
     closes the connection after replying if it leaves a body unread.
     This includes writes rejected before the upload finishes.
@@ -103,7 +109,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/CreateAdResponse"
         "400":
-          description: Invalid UUID, malformed input, missing or unknown field, or invalid value.
+          description: Unsupported HTTP version, invalid UUID, malformed input, missing or unknown field, or invalid value.
         "401":
           description: Missing or blank Authorization header.
         "408":
@@ -158,10 +164,10 @@ paths:
         in one transaction. Upload and storage share a 10-second deadline.
         At most eight uploads and two database operations can run concurrently
         for imports per API process. An overloaded server can reject the request
-        before reading it. All errors have empty bodies.
+        before reading it. Application errors have empty bodies.
         A lost reply or commit error can leave a completed batch in storage.
         Without a key, reconcile before resubmitting to avoid duplicates.
-        The API checks the caller header, capacity, key and declared size
+        On supported connections the API checks the caller header, capacity, key and declared size
         in that order. A matching historical receipt still replays before
         the blank-ad check.
       parameters:
@@ -206,7 +212,7 @@ paths:
                 ids: [1, 2]
         "400":
           description: |
-            Invalid or trailing input, unknown fields, embedded NUL, an
+            Unsupported HTTP version, invalid or trailing input, unknown fields, embedded NUL, an
             invalid value, a repeated or invalid key, or an invalid owner
             UUID. New batches cannot contain blank ads.
             No ads were saved. The response has no body.
@@ -283,9 +289,14 @@ paths:
         - userID: []
       description: |
         Supply the owner's UUID in the Authorization header, as for ad creation.
-        The service checks for a nonblank header before parsing the ad ID.
-        The request needs no body. Query parameters and body fields cannot
-        override the caller.
+        On supported connections the API checks the caller before the body
+        and the ad ID.
+        Send no body or transfer coding, even for an empty upload.
+        Omit Content-Length or send a single 0. Query parameters cannot
+        override the caller. After the caller check the operation has two
+        seconds, subject to any earlier request deadline. Application responses
+        are empty. The HTTP parser can reject malformed framing before routing
+        with its own error body.
 
         Deletion is permanent. Success returns an empty 204. A retry returns
         404 because the ad no longer matches. A 404 can also mean a different
@@ -299,7 +310,7 @@ paths:
         "204":
           description: The ad was deleted. The response has no body.
         "400":
-          description: The ad ID is not a signed 64-bit integer.
+          description: Unsupported HTTP version, invalid framing, incomplete body or invalid signed 64-bit ID.
         "401":
           description: The Authorization header is missing or blank.
         "404":

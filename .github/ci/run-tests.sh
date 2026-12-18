@@ -11,17 +11,17 @@ if grep -E '^[[:space:]]*--- SKIP:' "$log"; then
 fi
 
 # Guard the database entry points. Go reports packages with no tests as success.
-for suite in GetAdByID ConcurrentDeleteAdByID PriceFilters ImportAds ManualQuota ManualQuotaStore; do
+for suite in GetAdByID DeleteAdByID ConcurrentDeleteAdByID DeleteCapacity PriceFilters ImportAds ManualQuota ManualQuotaStore; do
   grep -q "^--- PASS: Test${suite}Postgres " "$log" || {
     echo "Missing PostgreSQL suite for $suite" >&2
     exit 1
   }
 done
 
-# The verifier is isolated from the public routes until activation.
-for suite in VerifierConfig Introspect IntrospectHTTPS IntrospectCapacity; do
+# Check the write protocol and issuer boundaries.
+for suite in VerifierConfig Introspect IntrospectHTTPS IntrospectCapacity DeleteRequestBody EarlyWriteRejection; do
   grep -q "^--- PASS: Test$suite " "$log" || {
-    echo "Missing verifier suite for $suite" >&2
+    echo "Missing write suite for $suite" >&2
     exit 1
   }
 done

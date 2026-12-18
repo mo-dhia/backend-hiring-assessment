@@ -22,6 +22,8 @@ curl -fsS http://127.0.0.1:8080/ads/1
 
 Ad 1 is a leather sofa sold by `bob`. Ads and PostgreSQL bind to loopback on ports 8080 and 5432. Override them with `ADS_PORT` and `ADS_DB_PORT`. The user service stays on the Compose network.
 
+Use HTTP/1.1 or later for writes, including the connection from any proxy to the API.
+
 See the [usage guide](ads/README.md) for writes, filters and retries, or open the [OpenAPI contract](ads/internal/cmd/ads-api/specs/openapi.yaml). Use `docker compose stop` to keep the sample containers and data for later.
 
 **Local trust boundary.** Writes take an owner UUID in `Authorization`. Anyone who can reach this demo can claim a public owner ID. Before exposing it, verify the caller, derive ownership from that identity and authorize imports separately. No identity provider is needed to run the assessment.
