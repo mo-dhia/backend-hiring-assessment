@@ -17,3 +17,11 @@ for suite in GetAdByID ConcurrentDeleteAdByID PriceFilters ImportAds ManualQuota
     exit 1
   }
 done
+
+# The verifier is isolated from the public routes until activation.
+for suite in VerifierConfig Introspect IntrospectHTTPS IntrospectCapacity; do
+  grep -q "^--- PASS: Test$suite " "$log" || {
+    echo "Missing verifier suite for $suite" >&2
+    exit 1
+  }
+done
