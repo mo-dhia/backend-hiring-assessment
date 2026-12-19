@@ -12,6 +12,9 @@ FROM source AS build-users
 RUN go build -mod=readonly -trimpath -o /service ./users/internal/cmd/users-api
 
 FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS runtime
+# Remove this step once the pinned image includes the fix for CVE-2026-124747.
+RUN apk add --no-cache --upgrade \
+    'busybox>=1.38.0-r12' 'busybox-binsh>=1.38.0-r12' 'ssl_client>=1.38.0-r12'
 USER 65532:65532
 ENTRYPOINT ["/service"]
 
