@@ -16,6 +16,10 @@ type Usecases struct {
 	ImportAds usecase.ImportAdsFunc
 }
 
+// A mux redirect can share a route's pattern. Mark the handlers that
+// actually read the body so redirects can respond to unfinished uploads.
+type upload struct{ http.Handler }
+
 // NewRouter wires the routes of the API.
 func NewRouter(usecases Usecases) http.Handler {
 	mux := http.NewServeMux()
@@ -23,18 +27,26 @@ func NewRouter(usecases Usecases) http.Handler {
 	mux.Handle("GET /ads", handlerListAds(usecases.ListAds))
 	mux.Handle("GET /ads/{adID}", handlerGetAd(usecases.GetAd))
 	mux.Handle("DELETE /ads/{adID}", middleware.RequireAuth(handlerDeleteAd(usecases.DeleteAd)))
-	mux.Handle("POST /ads", middleware.RequireAuth(handlerCreateAd(usecases.CreateAd)))
-	mux.Handle("POST /ads/import", middleware.RequireAuth(handlerImportAds(usecases.ImportAds)))
+	mux.Handle("POST /ads", upload{middleware.RequireAuth(handlerCreateAd(usecases.CreateAd))})
+	mux.Handle("POST /ads/import", upload{middleware.RequireAuth(handlerImportAds(usecases.ImportAds))})
 
 	mux.HandleFunc("GET /health", func(rw http.ResponseWriter, _ *http.Request) {
 		rw.WriteHeader(http.StatusOK)
 	})
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet, http.MethodHead, http.MethodDelete:
+		if r.ProtoMajor == 1 && (r.ContentLength != 0 || len(r.TransferEncoding) != 0) && !readsUpload(mux, r) {
 			middleware.CloseUnreadBody(w, r)
 		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+func readsUpload(mux *http.ServeMux, r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	handler, _ := mux.Handler(r)
+	_, ok := handler.(upload)
+	return ok
 }

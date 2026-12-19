@@ -6,7 +6,8 @@ info:
     Browse, create, import and delete classified ads.
     Send GET, HEAD and DELETE without a request body. On HTTP/1 the server
     closes the connection after replying if it leaves a body unread.
-    This includes writes rejected before the upload finishes.
+    Redirects (307), unknown paths (404) and unsupported methods (405)
+    can also return before the upload finishes.
   version: "1.7.1"
 
 servers:
