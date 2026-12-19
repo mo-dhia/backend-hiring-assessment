@@ -139,7 +139,7 @@ func (f *importFixture) excessManual(h http.Handler) {
 		status int
 	}{{"", 401}, {f.owner, 400}} {
 		r := httptest.NewRequestWithContext(ctx, "POST", "/ads", strings.NewReader("{"))
-		r.Header.Set("Authorization", tc.owner)
+		r.Header.Set("Authorization", fixtureHeader(tc.owner))
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, r)
 		manualResult(f.t, rec, tc.status)
@@ -158,7 +158,7 @@ func testManualCapacity(t *testing.T) {
 		}
 	}}
 	cfg, store, db := f.manualPool(tr)
-	h := cfg.router(store)
+	h := cfg.router(fixtureIdentity, store)
 	before := f.state()
 	// Repeat the full wave on the same router to detect any lost permit.
 	for wave := range 2 {
@@ -251,7 +251,7 @@ func testManualCleanup(t *testing.T) {
 		},
 	}
 	cfg, store, db := f.manualPool(tr)
-	h := cfg.router(pauseAfterEvent{store, events})
+	h := cfg.router(fixtureIdentity, pauseAfterEvent{store, events})
 	before := f.state()
 	originals := f.manualWave(h)
 	events.wait(3)
@@ -322,7 +322,7 @@ func testManualFairness(t *testing.T) {
 func TestDeleteCapacityPostgres(t *testing.T) {
 	f := setupManual(t)
 	cfg, store, db := f.manualPool(&manualTrace{})
-	h := cfg.router(store)
+	h := cfg.router(fixtureIdentity, store)
 	before := f.state()
 	// SHARE blocks every writer but permits ordinary SELECTs.
 	tx := f.hold("LOCK TABLE ads IN SHARE MODE")
@@ -330,7 +330,7 @@ func TestDeleteCapacityPostgres(t *testing.T) {
 	imports := []*batchCall{f.start(h, "", batchJSON, 10*time.Second), f.start(h, "", batchJSON, 10*time.Second)}
 	remove := func() *httptest.ResponseRecorder {
 		req := httptest.NewRequestWithContext(f.ctx, "DELETE", "/ads/1", nil)
-		req.Header.Set("Authorization", batchOwner)
+		req.Header.Set("Authorization", fixtureHeader(batchOwner))
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
 		return w
@@ -344,6 +344,7 @@ func TestDeleteCapacityPostgres(t *testing.T) {
 	excess := remove()
 	require.Equal(t, 503, excess.Code)
 	require.Equal(t, "1", excess.Header().Get("Retry-After"))
+	require.Empty(t, excess.Header().Values("Cache-Control"))
 	f.readers(h)()
 	f.waiters(7)
 	for _, call := range append(manual, imports...) {

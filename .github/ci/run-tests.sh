@@ -13,6 +13,7 @@ fi
 
 # A parent can pass even after a critical subtest has been removed.
 transfer=TestConcurrentDeleteAdByIDPostgres/former_owner_cannot_delete_after_transfer
+queries=TestWriteAuthorization/queries
 required=(
   TestGetAdByIDPostgres
   TestConcurrentDeleteAdByIDPostgres
@@ -38,6 +39,23 @@ required=(
   TestDeleteAdByIDPostgres
   TestDeleteRequestBody
   TestEarlyWriteRejection
+  TestAuthenticatedWritesPostgres
+  TestVerificationShutdownPostgres
+  TestRequireAuth
+  TestWriteAuthorization
+  TestAuthConfig
+  TestAuthDiagnostics
+  TestWriteAuthorization/public
+  "$queries"
+  TestWriteAuthorization/ordinary_queries
+  TestWriteAuthorization/query_upload
+  TestAuthenticatedWritesPostgres/identity
+  TestAuthenticatedWritesPostgres/isolation
+  TestAuthenticatedWritesPostgres/renewed_token
+  TestAuthenticatedWritesPostgres/outage
+  TestAuthenticatedWritesPostgres/revocation
+  TestAuthenticatedWritesPostgres/cancel_delete
+  TestAuthenticatedWritesPostgres/delete_body
 )
 
 check_results() {
@@ -52,10 +70,12 @@ check_results() {
 
 check_results "$log"
 
-# Prove the guard catches the missing ownership race with its parent still passing.
-grep -vE "^[[:space:]]*--- PASS: $transfer \(" "$log" > "$tmp/incomplete"
-grep -Eq '^--- PASS: TestConcurrentDeleteAdByIDPostgres \(' "$tmp/incomplete"
-if failure=$(check_results "$tmp/incomplete" 2>&1) || [[ $failure != "Missing test result for $transfer" ]]; then
-  echo "Expected the missing ownership transfer test to fail CI" >&2
-  exit 1
-fi
+# Check that a passing parent cannot hide a missing critical subtest.
+for child in "$transfer" "$queries"; do
+  grep -vE "^[[:space:]]*--- PASS: $child \(" "$log" > "$tmp/incomplete"
+  grep -Eq "^--- PASS: ${child%/*} \(" "$tmp/incomplete"
+  if failure=$(check_results "$tmp/incomplete" 2>&1) || [[ $failure != "Missing test result for $child" ]]; then
+    echo "Expected the missing $child test to fail CI" >&2
+    exit 1
+  fi
+done

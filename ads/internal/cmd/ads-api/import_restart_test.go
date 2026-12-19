@@ -25,14 +25,14 @@ func TestImportRollbackPostgres(t *testing.T) {
  decode('8d573cadde9cb4f7c36bad597c3793986e9f9c628fff10d001d4f708f6095207','hex'))`, batchOwner)
 	f.exec("ALTER SEQUENCE ads_id_seq RESTART WITH 9007199254740995")
 	first := f.pool(f.db.Config().Copy())
-	s := httptest.NewServer(Config{}.router(first))
+	s := httptest.NewServer(Config{}.router(fixtureIdentity, first))
 	defer s.Close()
 	client := s.Client()
 	client.Timeout = 2 * time.Second
 	send := func() (*http.Response, error) {
 		req, err := http.NewRequestWithContext(f.ctx, "POST", s.URL+"/ads/import", strings.NewReader(batchJSON))
 		require.NoError(t, err)
-		req.Header.Set("Authorization", batchOwner)
+		req.Header.Set("Authorization", fixtureHeader(batchOwner))
 		req.Header.Set("Idempotency-Key", "restart")
 		return client.Do(req)
 	}
@@ -51,7 +51,7 @@ func TestImportRollbackPostgres(t *testing.T) {
 	}
 	require.Error(t, err)
 	require.Equal(t, before, f.snapshot())
-	f.router = Config{}.router(f.pool(f.db.Config().Copy()))
+	f.router = Config{}.router(fixtureIdentity, f.pool(f.db.Config().Copy()))
 	f.replay("restart", batchJSON, []int64{rows[2].ID, rows[3].ID})
 	f.replay("v1", batchJSON, []int64{firstGenerated, firstGenerated + 1})
 	f.submit("restart", "{}", 409)

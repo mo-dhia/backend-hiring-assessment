@@ -27,6 +27,7 @@ import (
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/domain"
 	adshttp "github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/http"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/usecase"
+	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/common/model"
 	mockusers "github.mpi-internal.com/leboncoin/backend-hiring-assessment/users/pkg/mock"
 )
 
@@ -35,9 +36,13 @@ func TestDeleteAdByIDPostgres(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	store, _ := newDeleteTestStore(t, ctx, cfg)
-	var calls atomic.Int32
+	var calls, verifications atomic.Int32
+	verify := func(ctx context.Context, token string) (model.UserID, string, error) {
+		verifications.Add(1)
+		return fixtureIdentity(ctx, token)
+	}
 	deleteAd := usecase.NewDeleteAdByIDFunc(store)
-	router := adshttp.NewRouter(adshttp.Usecases{
+	router := adshttp.NewRouter(verify, adshttp.Usecases{
 		DeleteAd: func(ctx context.Context, id domain.AdID, user domain.UserID) error {
 			calls.Add(1)
 			return deleteAd(ctx, id, user)
@@ -52,7 +57,7 @@ func TestDeleteAdByIDPostgres(t *testing.T) {
 	request := func(method, path, caller string) int {
 		req := httptest.NewRequestWithContext(ctx, method, path, nil)
 		if caller != "" {
-			req.Header.Set("Authorization", caller)
+			req.Header.Set("Authorization", fixtureHeader(caller))
 		}
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
@@ -77,7 +82,7 @@ func TestDeleteAdByIDPostgres(t *testing.T) {
 	t.Run("http10", func(t *testing.T) {
 		s := httptest.NewServer(router)
 		defer s.Close()
-		const auth = "Authorization: " + owner + "\r\n"
+		auth := "Authorization: " + fixtureHeader(owner) + "\r\n"
 		for _, headers := range []string{
 			auth + "Transfer-Encoding: chunked\r\n",
 			auth + "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n",
@@ -87,18 +92,20 @@ func TestDeleteAdByIDPostgres(t *testing.T) {
 			if strings.Contains(headers, "Length: 42") {
 				partial = "{"
 			}
-			legacyDelete(t, s.Listener.Addr().String(), target, headers, partial)
+			rejectLegacyWrite(t, s.Listener.Addr().String(), "DELETE", target, headers, partial)
+			require.Zero(t, verifications.Load())
 			require.Zero(t, calls.Load())
 			require.Equal(t, want, snapshot())
 		}
 		for _, path := range []string{"/" + target, "/other", "/health"} {
-			legacyDelete(t, s.Listener.Addr().String(), path, auth, "")
+			rejectLegacyWrite(t, s.Listener.Addr().String(), "DELETE", path, auth, "")
+			require.Zero(t, verifications.Load())
 			require.Zero(t, calls.Load())
 			require.Equal(t, want, snapshot())
 		}
 	})
 	req := httptest.NewRequestWithContext(ctx, "DELETE", target, strings.NewReader("{}"))
-	req.Header.Set("Authorization", owner)
+	req.Header.Set("Authorization", fixtureHeader(owner))
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusBadRequest, rec.Code)
@@ -125,16 +132,16 @@ func TestDeleteAdByIDPostgres(t *testing.T) {
 
 // Observe both the explicit close and socket EOF while the peer is
 // still connected, even when it has only sent part of the declared body.
-func legacyDelete(t *testing.T, addr, target, headers, partial string) {
+func rejectLegacyWrite(t *testing.T, addr, method, target, headers, payload string) {
 	t.Helper()
 	c, err := net.DialTimeout("tcp", addr, time.Second)
 	require.NoError(t, err)
 	defer c.Close()
 	require.NoError(t, c.SetDeadline(time.Now().Add(time.Second)))
-	_, err = fmt.Fprintf(c, "DELETE %s HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\n%s\r\n%s", target, headers, partial)
+	_, err = fmt.Fprintf(c, "%s %s HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\n%s\r\n%s", method, target, headers, payload)
 	require.NoError(t, err)
 	raw, err := io.ReadAll(c)
-	require.NoError(t, err, "waiting for DELETE response and closure")
+	require.NoError(t, err, "waiting for %s %s response and closure", method, target)
 	require.Contains(t, string(raw), "\r\nConnection: close\r\n")
 	resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(raw)), nil)
 	require.NoError(t, err)
@@ -164,7 +171,7 @@ func TestConcurrentDeleteAdByIDPostgres(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			store, control := newDeleteTestStore(t, ctx, cfg)
-			router := adshttp.NewRouter(adshttp.Usecases{DeleteAd: usecase.NewDeleteAdByIDFunc(store)})
+			router := adshttp.NewRouter(fixtureIdentity, adshttp.Usecases{DeleteAd: usecase.NewDeleteAdByIDFunc(store)})
 
 			// The previous owner is visible to readers until this writer commits.
 			tx, err := control.Begin(ctx)
@@ -186,7 +193,7 @@ func TestConcurrentDeleteAdByIDPostgres(t *testing.T) {
 			for range 2 {
 				requests.Go(func() {
 					req := httptest.NewRequestWithContext(ctx, http.MethodDelete, "/ads/1", nil)
-					req.Header.Set("Authorization", strings.ToUpper(owner))
+					req.Header.Set("Authorization", fixtureHeader(strings.ToUpper(owner)))
 					rec := httptest.NewRecorder()
 					router.ServeHTTP(rec, req)
 					results <- rec.Code

@@ -2,6 +2,7 @@ package http
 
 import (
 	"net/http"
+	"net/url"
 
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/usecase"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/common/middleware"
@@ -20,15 +21,22 @@ type Usecases struct {
 // actually read the body so redirects can respond to unfinished uploads.
 type upload struct{ http.Handler }
 
-// NewRouter wires the routes of the API.
-func NewRouter(usecases Usecases) http.Handler {
-	mux := http.NewServeMux()
+const (
+	realm    = "ads-api"
+	listPath = "/ads"
+)
 
-	mux.Handle("GET /ads", handlerListAds(usecases.ListAds))
+// NewRouter wires the routes of the API.
+func NewRouter(verify middleware.VerifyToken, usecases Usecases) http.Handler {
+	mux := http.NewServeMux()
+	write := middleware.RequireAuth(verify, realm, "ads:write")
+	batch := middleware.RequireAuth(verify, realm, "ads:import")
+
+	mux.Handle("GET "+listPath, handlerListAds(usecases.ListAds))
 	mux.Handle("GET /ads/{adID}", handlerGetAd(usecases.GetAd))
-	mux.Handle("DELETE /ads/{adID}", middleware.RequireAuth(handlerDeleteAd(usecases.DeleteAd)))
-	mux.Handle("POST /ads", upload{middleware.RequireAuth(handlerCreateAd(usecases.CreateAd))})
-	mux.Handle("POST /ads/import", upload{middleware.RequireAuth(handlerImportAds(usecases.ImportAds))})
+	mux.Handle("DELETE /ads/{adID}", write(handlerDeleteAd(usecases.DeleteAd)))
+	mux.Handle("POST /ads", upload{write(handlerCreateAd(usecases.CreateAd))})
+	mux.Handle("POST /ads/import", upload{batch(handlerImportAds(usecases.ImportAds))})
 
 	mux.HandleFunc("GET /health", func(rw http.ResponseWriter, _ *http.Request) {
 		rw.WriteHeader(http.StatusOK)
@@ -46,7 +54,20 @@ func NewRouter(usecases Usecases) http.Handler {
 		} else if r.ProtoMajor == 1 && (r.ContentLength != 0 || len(r.TransferEncoding) != 0) && !readsUpload(mux, r) {
 			middleware.CloseUnreadBody(w, r)
 		}
-		mux.ServeHTTP(w, r)
+		// Strip credentials before the mux can copy them into a redirect.
+		clean := withoutQueryToken(r)
+		if clean == nil {
+			middleware.RejectTokenRequest(w, r, realm)
+			return
+		}
+		if clean != r && goesToList(clean.URL) {
+			// Removing a broken field must not turn a bad filter into a broader search.
+			if _, err := url.ParseQuery(r.URL.RawQuery); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		}
+		mux.ServeHTTP(w, clean)
 	})
 }
 

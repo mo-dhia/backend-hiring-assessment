@@ -21,7 +21,7 @@ import (
 
 func newCreateAdServer(fn usecase.CreateAdFunc) *httptest.Server {
 	mux := http.NewServeMux()
-	mux.Handle("POST /ads", middleware.RequireAuth(handlerCreateAd(fn)))
+	mux.Handle("POST /ads", middleware.RequireAuth(verifyFixture, realm, "ads:write")(handlerCreateAd(fn)))
 	return httptest.NewServer(mux)
 }
 
@@ -34,7 +34,7 @@ func postJSON(t *testing.T, url string, body any, authHeader string) *http.Respo
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
 	if authHeader != "" {
-		req.Header.Set("Authorization", authHeader)
+		req.Header.Set("Authorization", fixtureHeader(authHeader))
 	}
 
 	resp, err := http.DefaultClient.Do(req)
@@ -107,7 +107,7 @@ func TestHandlerCreateAd(t *testing.T) {
 		req, err := http.NewRequest(http.MethodPost, srv.URL+"/ads", bytes.NewBufferString("not json"))
 		require.NoError(t, err)
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", testOwner)
+		req.Header.Set("Authorization", fixtureBearer)
 
 		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
@@ -134,7 +134,7 @@ const zeroAd = `{"title":"Free","price_cents":0,"photo_url":""}`
 
 func TestCreateBody(t *testing.T) {
 	var calls int
-	router := NewRouter(Usecases{CreateAd: func(ctx context.Context, req usecase.CreateAdRequest) (domain.AdID, error) {
+	router := NewRouter(verifyFixture, Usecases{CreateAd: func(ctx context.Context, req usecase.CreateAdRequest) (domain.AdID, error) {
 		calls++
 		require.Equal(t, usecase.CreateAdRequest{Title: "Free", OwnerID: testOwner}, req)
 		return 7, nil
@@ -164,7 +164,7 @@ func TestCreateBody(t *testing.T) {
 	} {
 		before := calls
 		req := httptest.NewRequest("POST", "/ads", strings.NewReader(tc.body))
-		req.Header.Set("Authorization", tc.owner)
+		req.Header.Set("Authorization", fixtureHeader(tc.owner))
 		req.Header.Set("Idempotency-Key", "ignored")
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, req)
@@ -195,9 +195,9 @@ func TestWriteCallerContext(t *testing.T) {
 		}), `{"ads":[{}]}`},
 	} {
 		r := httptest.NewRequest("POST", "/ads", strings.NewReader(tc.body))
-		r.Header.Set("Authorization", "  "+testOwner+"\t")
+		r.Header.Set("Authorization", fixtureBearer)
 		w := httptest.NewRecorder()
-		middleware.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		middleware.RequireAuth(verifyFixture, realm, "ads:write")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r.Header.Set("Authorization", "bbbbbbbb-0000-0000-0000-000000000002")
 			tc.fn.ServeHTTP(w, r)
 		})).ServeHTTP(w, r)
@@ -223,7 +223,7 @@ func TestManualQuotaHTTP(t *testing.T) {
 		var calls int
 		var wantDeadline time.Time
 		var outcome error
-		h := NewRouter(Usecases{CreateAd: func(ctx context.Context, req usecase.CreateAdRequest) (domain.AdID, error) {
+		h := NewRouter(verifyFixture, Usecases{CreateAd: func(ctx context.Context, req usecase.CreateAdRequest) (domain.AdID, error) {
 			calls++
 			actual, _ := ctx.Deadline()
 			require.Equal(t, wantDeadline, actual)
@@ -235,7 +235,7 @@ func TestManualQuotaHTTP(t *testing.T) {
 		}})
 		request := func(body string) *http.Request {
 			r := httptest.NewRequest("POST", "/ads", strings.NewReader(body))
-			r.Header.Set("Authorization", " "+testOwner+" ")
+			r.Header.Set("Authorization", fixtureBearer)
 			return r
 		}
 		for _, tc := range []struct {

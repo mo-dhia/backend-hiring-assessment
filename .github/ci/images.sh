@@ -4,7 +4,8 @@ set -euo pipefail
 export COMPOSE_PROJECT_NAME="adsbuild$(openssl rand -hex 8)"
 tmp=$(mktemp -d)
 scanner=docker.io/aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
-export ADS_PORT=0 ADS_DB_PORT=0
+export ADS_PORT=0 ADS_DB_PORT=0 COMPOSE_DISABLE_ENV_FILE=1 COMPOSE_FILE=docker-compose.yml
+unset ADS_AUTH_ISSUER ADS_AUTH_INTROSPECTION_URL ADS_AUTH_CLIENT_ID ADS_AUTH_CLIENT_SECRET SSL_CERT_FILE SSL_CERT_DIR
 cache=$(docker volume create)
 cleanup() {
   docker compose down -v --rmi local --remove-orphans
@@ -32,6 +33,8 @@ mkdir "$tmp/images"
 for service in ads-api users-api; do
   image="$COMPOSE_PROJECT_NAME-$service"
   test "$(docker inspect -f '{{.Config.User}}' "$image")" = 65532:65532
+  docker run --rm --network none --entrypoint sh "$image" -ec \
+    'for f in /issuer /issuer-ca.pem /key.pem; do test ! -e "$f"; done'
   docker run --rm --network none --entrypoint cat "$image" /service > "$tmp/$service"
   govulncheck -mode=binary "$tmp/$service"
   docker save "$image" -o "$tmp/images/$service.tar"

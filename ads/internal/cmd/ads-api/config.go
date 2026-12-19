@@ -3,6 +3,8 @@ package main
 import (
 	"os"
 	"time"
+
+	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/auth"
 )
 
 // Config holds everything the API needs to start.
@@ -15,12 +17,20 @@ type Config struct {
 	IdentityURL string
 	// IdentityTimeout is the requested lookup timeout. The router applies the limits.
 	IdentityTimeout time.Duration
+	// Auth configures verification for writes. Empty settings leave only reads enabled.
+	Auth auth.Config
 }
 
 // Load reads the configuration from the environment.
 func Load() Config {
 	timeout, _ := time.ParseDuration(os.Getenv("IDENTITY_TIMEOUT"))
 	return Config{
+		Auth: auth.Config{
+			Endpoint:     os.Getenv("ADS_AUTH_INTROSPECTION_URL"),
+			Issuer:       os.Getenv("ADS_AUTH_ISSUER"),
+			ClientID:     os.Getenv("ADS_AUTH_CLIENT_ID"),
+			ClientSecret: os.Getenv("ADS_AUTH_CLIENT_SECRET"),
+		},
 		HTTPAddr:        text("HTTP_ADDR", ":8080"),
 		DatabaseURL:     text("DATABASE_URL", "postgres://ads:ads@localhost:5432/ads?sslmode=disable"),
 		IdentityURL:     text("IDENTITY_URL", "http://localhost:8081"),

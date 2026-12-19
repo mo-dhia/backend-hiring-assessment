@@ -57,7 +57,7 @@ func setupManual(t *testing.T) *importFixture {
 
 func postManual(ctx context.Context, h http.Handler, owner string) *httptest.ResponseRecorder {
 	r := httptest.NewRequestWithContext(ctx, "POST", "/ads", strings.NewReader(manualBody))
-	r.Header.Set("Authorization", owner)
+	r.Header.Set("Authorization", fixtureHeader(owner))
 	r.Header.Set("Idempotency-Key", "ignored")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
@@ -165,7 +165,7 @@ func (f *importFixture) denied(owner string, code int, until time.Time) {
 func (f *importFixture) deleteOwned(id int64) {
 	f.t.Helper()
 	req := httptest.NewRequestWithContext(f.ctx, "DELETE", fmt.Sprintf("/ads/%d", id), nil)
-	req.Header.Set("Authorization", f.owner)
+	req.Header.Set("Authorization", fixtureHeader(f.owner))
 	w := httptest.NewRecorder()
 	f.router.ServeHTTP(w, req)
 	require.Equal(f.t, 204, w.Code)
@@ -184,7 +184,7 @@ func testManualRolling(t *testing.T) {
 	defer server.Close()
 	r, err := http.NewRequestWithContext(f.ctx, "POST", server.URL+"/ads", strings.NewReader(manualBody))
 	require.NoError(t, err)
-	r.Header.Set("Authorization", f.owner)
+	r.Header.Set("Authorization", fixtureHeader(f.owner))
 	r.Header.Set("Idempotency-Key", "ignored")
 	resp, err := server.Client().Do(r)
 	if resp != nil {
@@ -207,7 +207,7 @@ func testManualRolling(t *testing.T) {
 	require.Len(t, f.rows(), 5)
 	require.Len(t, f.events(), 5)
 	f.countReceipts(0)
-	f.router = Config{}.router(f.pool(f.db.Config().Copy()))
+	f.router = Config{}.router(fixtureIdentity, f.pool(f.db.Config().Copy()))
 	f.denied(f.owner, 429, first.At.Add(24*time.Hour))
 	history := f.history()
 	f.deleteOwned(first.ID)
@@ -228,7 +228,7 @@ func testManualRolling(t *testing.T) {
 	paused := f.history()
 	for i := range 2 {
 		if i == 1 {
-			f.router = Config{}.router(f.pool(f.db.Config().Copy()))
+			f.router = Config{}.router(fixtureIdentity, f.pool(f.db.Config().Copy()))
 		}
 		f.denied(f.alias(), 503, opens)
 		f.denied(other, 503, opens)
@@ -319,7 +319,7 @@ func testManualImports(t *testing.T) {
 			cancel()
 		}
 	}}
-	h := Config{}.router(f.pool(cfg))
+	h := Config{}.router(fixtureIdentity, f.pool(cfg))
 	manualResult(t, postManual(ctx, h, f.owner), 500)
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
 	require.Equal(t, before, f.snapshot())

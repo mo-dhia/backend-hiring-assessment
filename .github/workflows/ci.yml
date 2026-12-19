@@ -54,6 +54,9 @@ jobs:
           fi
           go vet ./...
           CGO_ENABLED=0 go build ./...
+          # The ./... pattern skips the issuer fixture under .github.
+          go vet ./.github/ci
+          CGO_ENABLED=0 GOPROXY=off go build -o /dev/null ./.github/ci
 
       - name: Validate OpenAPI and examples
         run: |
@@ -66,6 +69,7 @@ jobs:
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           govulncheck -test ./...
+          govulncheck -test ./.github/ci
 
       - name: Prepare the disposable database
         id: database

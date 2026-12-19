@@ -22,10 +22,10 @@ func TestHandlerDeleteAd(t *testing.T) {
 	t.Run("deadline", testDeleteDeadline)
 	t.Run("complete body", func(t *testing.T) {
 		req := httptest.NewRequest("DELETE", "/ads/42", strings.NewReader(`{"user_id":"other"}`))
-		req.Header.Set("Authorization", "caller")
+		req.Header.Set("Authorization", fixtureBearer)
 		rec := httptest.NewRecorder()
 		calls := 0
-		router := NewRouter(Usecases{DeleteAd: func(context.Context, domain.AdID, domain.UserID) error { calls++; return nil }})
+		router := NewRouter(verifyFixture, Usecases{DeleteAd: func(context.Context, domain.AdID, domain.UserID) error { calls++; return nil }})
 		router.ServeHTTP(rec, req)
 		require.Zero(t, calls)
 		require.Equal(t, 400, rec.Code)
@@ -36,16 +36,16 @@ func TestHandlerDeleteAd(t *testing.T) {
 
 	t.Run("deletes only for the authenticated caller", func(t *testing.T) {
 		calls := 0
-		router := NewRouter(Usecases{DeleteAd: func(ctx context.Context, id domain.AdID, owner domain.UserID) error {
+		router := NewRouter(verifyFixture, Usecases{DeleteAd: func(ctx context.Context, id domain.AdID, owner domain.UserID) error {
 			calls++
 			assert.NoError(t, ctx.Err())
 			assert.Equal(t, domain.AdID(4294967297), id)
-			assert.Equal(t, domain.UserID("caller"), owner)
+			assert.Equal(t, domain.UserID(testOwner), owner)
 			return nil
 		}})
 
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "/ads/4294967297?user_id=other", nil)
-		req.Header.Set("Authorization", " caller ")
+		req.Header.Set("Authorization", fixtureBearer)
 		rec := &deleteRecorder{ResponseRecorder: httptest.NewRecorder()}
 		router.ServeHTTP(rec, req)
 		assert.Empty(t, rec.deadlines)
@@ -64,11 +64,11 @@ func TestHandlerDeleteAd(t *testing.T) {
 		{"database failure", errors.New("internal database details"), http.StatusInternalServerError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			router := NewRouter(Usecases{DeleteAd: func(context.Context, domain.AdID, domain.UserID) error {
+			router := NewRouter(verifyFixture, Usecases{DeleteAd: func(context.Context, domain.AdID, domain.UserID) error {
 				return tc.err
 			}})
 			req := httptest.NewRequest(http.MethodDelete, "/ads/42", nil)
-			req.Header.Set("Authorization", "caller")
+			req.Header.Set("Authorization", fixtureBearer)
 			rec := httptest.NewRecorder()
 			router.ServeHTTP(rec, req)
 
@@ -125,10 +125,10 @@ func testDeleteDeadline(t *testing.T) {
 		} {
 			parent, cancel := context.WithTimeout(t.Context(), tc.parent)
 			req := httptest.NewRequestWithContext(parent, "DELETE", "/ads/1", nil)
-			req.Header.Set("Authorization", "caller")
+			req.Header.Set("Authorization", fixtureBearer)
 			rec := httptest.NewRecorder()
 			var dispatched context.Context
-			router := NewRouter(Usecases{DeleteAd: func(ctx context.Context, _ domain.AdID, _ domain.UserID) error {
+			router := NewRouter(verifyFixture, Usecases{DeleteAd: func(ctx context.Context, _ domain.AdID, _ domain.UserID) error {
 				dispatched = ctx
 				deadline, ok := ctx.Deadline()
 				require.True(t, ok, tc.name)
@@ -164,18 +164,18 @@ func TestDeleteAdUsesCallerFromContext(t *testing.T) {
 		return nil
 	})
 	// A later header change must not override the caller recorded by RequireAuth.
-	auth := middleware.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	auth := middleware.RequireAuth(verifyFixture, realm, "ads:write")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set("Authorization", "other")
 		handler.ServeHTTP(w, r)
 	}))
 	req := httptest.NewRequest(http.MethodDelete, "/ads/42", nil)
 	req.SetPathValue("adID", "42")
-	req.Header.Set("Authorization", "caller")
+	req.Header.Set("Authorization", fixtureBearer)
 	rec := httptest.NewRecorder()
 	auth.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusNoContent, rec.Code)
 
-	assert.Equal(t, domain.UserID("caller"), received)
+	assert.Equal(t, domain.UserID(testOwner), received)
 }
 
 func TestDeleteAdRejectsInvalidRequests(t *testing.T) {
@@ -192,13 +192,13 @@ func TestDeleteAdRejectsInvalidRequests(t *testing.T) {
 		{"id exceeds int64", "9223372036854775808", "caller", http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			router := NewRouter(Usecases{DeleteAd: func(context.Context, domain.AdID, domain.UserID) error {
+			router := NewRouter(verifyFixture, Usecases{DeleteAd: func(context.Context, domain.AdID, domain.UserID) error {
 				t.Fatal("invalid requests must not reach the use case")
 				return nil
 			}})
 			req := httptest.NewRequest(http.MethodDelete, "/ads/"+tc.id, nil)
 			if tc.auth != "" {
-				req.Header.Set("Authorization", tc.auth)
+				req.Header.Set("Authorization", fixtureHeader(tc.auth))
 			}
 			rec := httptest.NewRecorder()
 			router.ServeHTTP(rec, req)
