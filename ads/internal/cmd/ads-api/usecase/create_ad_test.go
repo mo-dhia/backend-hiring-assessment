@@ -2,14 +2,11 @@ package usecase_test
 
 import (
 	"context"
-	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"fmt"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao"
@@ -25,8 +22,8 @@ func TestCreateAd(t *testing.T) {
 	}
 	checked := time.Now()
 	busy := usecase.ManualDelay{Seconds: 1}
-	lock := fmt.Errorf("locked: %w", &pgconn.PgError{Code: "55P03"})
-	schema := fmt.Errorf("check manual quota: %w", &pgconn.PgError{Code: "42P01"})
+	lock := fmt.Errorf("locked: %w", dao.ErrBusy)
+	schema := fmt.Errorf("check manual quota: %w", errors.New("missing table"))
 	fault := errors.New("connection reset")
 	for _, tc := range []struct {
 		name, stop string
@@ -41,10 +38,6 @@ func TestCreateAd(t *testing.T) {
 		{"quota deadline", "check", fmt.Errorf("check: %w", context.DeadlineExceeded), false, busy},
 		{"lock", "check", lock, false, busy},
 		{"schema", "check", schema, true, schema},
-		{"automatic rollback", "check", fmt.Errorf("check: %w", sql.ErrTxDone), true, busy},
-		{"unexpected rollback", "check", fmt.Errorf("check: %w", sql.ErrTxDone), false, sql.ErrTxDone},
-		{"canceled connection", "create", fmt.Errorf("insert: %w", driver.ErrBadConn), true, busy},
-		{"broken connection", "create", fmt.Errorf("insert: %w", driver.ErrBadConn), false, driver.ErrBadConn},
 		{"full", "full", nil, true, usecase.ManualDelay{Seconds: 90, QuotaExceeded: true}},
 		{"pause before quota", "pause", nil, true, usecase.ManualDelay{Seconds: 75}},
 		{"canceled after check", "check", nil, true, busy},

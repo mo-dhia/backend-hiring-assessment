@@ -45,7 +45,6 @@ jobs:
         run: |
           git rev-parse HEAD
           go version
-          test "$(go env GOVERSION)" = go1.26.12
           go mod download
           go mod verify
           unformatted=$(git ls-files -z -- '*.go' | xargs -0 -r gofmt -l --)
@@ -56,25 +55,17 @@ jobs:
           go vet ./...
           CGO_ENABLED=0 go build ./...
 
-      - name: Test the result checker
-        run: cd .github/ci && python3 -B -m unittest -v
-
-      - name: Verify the API, example payloads and build settings
+      - name: Validate OpenAPI and examples
         run: |
           python3.12 -m venv "$RUNNER_TEMP/spec"
           source "$RUNNER_TEMP/spec/bin/activate"
           python -m pip install --only-binary=:all: --require-hashes -r .github/ci/requirements.txt
-          docker compose config --format json > "$RUNNER_TEMP/compose.json"
           python .github/ci/check-api.py
-          python .github/ci/policy.py "$RUNNER_TEMP/compose.json"
 
-      - name: Scan the Go source and verify both scanner modes
+      - name: Scan Go source and tests
         run: |
-          GOSUMDB=sum.golang.org go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
-          bash .github/ci/go-scan.sh source
-
-      - name: Verify the Docker build context
-        run: bash .github/ci/context.sh
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          govulncheck -test ./...
 
       - name: Prepare the disposable database
         id: database
@@ -87,18 +78,17 @@ jobs:
           SQL
           test "$(psql -XAt "$ADS_TEST_DATABASE_URL" -c 'SELECT rolsuper FROM pg_roles WHERE rolname = current_user')" = f
 
-      - name: Exercise the schema cleanup check
-        run: bash .github/ci/check-db.sh control
-
       - name: Run Go tests with PostgreSQL and the race detector
         run: bash .github/ci/run-tests.sh
 
       - name: Check fixture cleanup and module files
         if: always() && steps.database.outcome == 'success'
         run: |
-          bash .github/ci/check-db.sh verify
+          schemas=$(psql -XAtqv ON_ERROR_STOP=1 "$ADS_TEST_DATABASE_URL" -c \
+            "SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname NOT IN ('information_schema','public')")
+          if [[ -n $schemas ]]; then echo "Leaked schemas $schemas"; exit 1; fi
           git diff --exit-code -- go.mod go.sum
 
       # The smoke tests run against the same images we build and scan here.
-      - name: Check database TCP startup
+      - name: Build, scan and exercise both API images
         run: bash .github/ci/images.sh

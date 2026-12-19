@@ -13,7 +13,7 @@ type Config struct {
 	DatabaseURL string
 	// IdentityURL is the base URL of the identity service.
 	IdentityURL string
-	// IdentityTimeout bounds every call to the identity service.
+	// IdentityTimeout is the requested lookup timeout. The router applies the limits.
 	IdentityTimeout time.Duration
 }
 
@@ -24,7 +24,7 @@ func Load() Config {
 		HTTPAddr:        text("HTTP_ADDR", ":8080"),
 		DatabaseURL:     text("DATABASE_URL", "postgres://ads:ads@localhost:5432/ads?sslmode=disable"),
 		IdentityURL:     text("IDENTITY_URL", "http://localhost:8081"),
-		IdentityTimeout: identityTimeout(timeout),
+		IdentityTimeout: timeout,
 	}
 }
 

@@ -29,7 +29,7 @@ func (d *DAO) ReserveImport(ctx context.Context, b dao.ImportBatch) ([]domain.Ad
 		if err == nil {
 			return nil, dao.ErrBadReceipt
 		}
-		return nil, fmt.Errorf("reserve import: %w", err)
+		return nil, fmt.Errorf("reserve import: %w", writeError(ctx, err))
 	}
 
 	const lookup = `SELECT request_hash, item_count, ad_ids,
@@ -43,7 +43,7 @@ func (d *DAO) ReserveImport(ctx context.Context, b dao.ImportBatch) ([]domain.Ad
 		return nil, dao.ErrBadReceipt
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read import: %w", err)
+		return nil, fmt.Errorf("read import: %w", writeError(ctx, err))
 	}
 
 	// Validate against the stored metadata first. A damaged request digest
@@ -52,13 +52,7 @@ func (d *DAO) ReserveImport(ctx context.Context, b dao.ImportBatch) ([]domain.Ad
 	if !intact || len(hash) != len(b.RequestHash) || json.Unmarshal(raw, &ids) != nil || ids == nil || len(ids) != count {
 		return nil, dao.ErrBadReceipt
 	}
-	seen := make(map[domain.AdID]bool, count)
-	for _, id := range ids {
-		if id <= 0 || seen[id] {
-			return nil, dao.ErrBadReceipt
-		}
-		seen[id] = true
-	}
+	// import_result_v1 already checks that every ID is positive and unique.
 	if !bytes.Equal(hash, b.RequestHash[:]) || b.Count != count {
 		return nil, dao.ErrImportConflict
 	}
@@ -79,11 +73,11 @@ func (d *DAO) CompleteImport(ctx context.Context, b dao.ImportBatch, ids []domai
  WHERE owner_id=$1::uuid AND key_hash=$2 AND request_hash=$3 AND completed_at IS NULL`
 	result, err := d.tx.ExecContext(ctx, complete, string(b.Owner), b.KeyHash[:], b.RequestHash[:], raw)
 	if err != nil {
-		return fmt.Errorf("complete import: %w", err)
+		return fmt.Errorf("complete import: %w", writeError(ctx, err))
 	}
 	n, err := result.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("verify import: %w", err)
+		return fmt.Errorf("verify import: %w", writeError(ctx, err))
 	}
 	if n != 1 {
 		return dao.ErrBadReceipt

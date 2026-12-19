@@ -275,6 +275,9 @@ type queryTag struct{}
 func (tr *queryTrace) TraceQueryStart(ctx context.Context, c *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
 	fields := strings.Fields(strings.ToLower(d.SQL))
 	cmd := fields[0]
+	if cmd == "with" && strings.Contains(d.SQL, "INSERT INTO ads") {
+		cmd = "insert ads"
+	}
 	if cmd == "insert" {
 		cmd += " " + fields[2]
 	}
@@ -377,7 +380,7 @@ func receiptLock(t *testing.T, finalize bool) {
 	require.Equal(t, []string{failed}, trace.failures)
 	require.NotContains(t, trace.cmds, "commit")
 	if finalize {
-		require.Equal(t, 2, strings.Count(strings.Join(trace.cmds, ","), "insert ads"))
+		require.Contains(t, trace.cmds, "insert ads")
 	}
 	resultIDs(t, w, 503)
 	f.waiters(0)

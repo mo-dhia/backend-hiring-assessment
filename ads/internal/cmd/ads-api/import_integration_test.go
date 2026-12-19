@@ -155,6 +155,8 @@ func (f *importFixture) checkBatch(ids []int64) {
 }
 
 func TestImportAdsPostgres(t *testing.T) {
+	t.Run("maximum", testMaximumBatch)
+	t.Run("empty_item", testEmptyItem)
 	t.Run("unkeyed", func(t *testing.T) {
 		f := setupImport(t)
 		before := f.snapshot()
@@ -206,7 +208,7 @@ func TestImportAdsPostgres(t *testing.T) {
 		want       []persistedAd
 	}{
 		{"repeated_item_fields", `{"adſ":[{"title":"bike","Title":null},{"title":"a","Title":"b","price_cents":3,"Price_cents":null,"photo_url":"p","Photo_URL":null}]}`, []persistedAd{{Title: "bike"}, {Title: "b", Price: 3, Photo: "p"}}},
-		{"cross_item_defaults", `{"ads":[{"title":"a","price_cents":5,"photo_url":"p"},{},null,{"title":null},{"price_cents":3},{"title":"b","price_cents":1,"photo_url":"q"}]}`, []persistedAd{{Title: "a", Price: 5, Photo: "p"}, {}, {}, {}, {Price: 3}, {Title: "b", Price: 1, Photo: "q"}}},
+		{"cross_item_defaults", `{"ads":[{"title":"a","price_cents":5,"photo_url":"p"},{"price_cents":3},{"title":"b","price_cents":1,"photo_url":"q"}]}`, []persistedAd{{Title: "a", Price: 5, Photo: "p"}, {Price: 3}, {Title: "b", Price: 1, Photo: "q"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := setupImport(t)
@@ -352,9 +354,9 @@ func testKeyedImport(t *testing.T) {
 	require.Empty(t, empty)
 	f.replay("empty", `{"ads":[]}`, empty)
 	f.submit("empty", batchJSON, 409)
-	zero := f.submit("zero", `{"ads":[null]}`, 201)
+	zero := f.submit("zero", `{"ads":[{"title":"free"}]}`, 201)
 	require.Len(t, zero, 1)
-	f.replay("zero", `{"ads":[{}]}`, zero)
+	f.replay("zero", `{"ads":[{"title":"free","price_cents":0}]}`, zero)
 	single := f.submit("duplicate", `{"ads":[{"title":"bike","Title":null}]}`, 201)
 	require.Len(t, single, 1)
 	rows := f.rows()
@@ -510,6 +512,15 @@ func (f *importFixture) loggingRouter(cfg *pgx.ConnConfig) (http.Handler, receip
 func TestImportReceiptBindingPostgres(t *testing.T) {
 	f := setupImport(t)
 	var events receiptLog
+	// A suppressed completion must roll back both the reservation and its ads.
+	f.exec(`CREATE FUNCTION skip_completion() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RETURN NULL; END $$;
+        CREATE TRIGGER skip_completion BEFORE UPDATE ON import_receipts
+        FOR EACH ROW EXECUTE FUNCTION skip_completion()`)
+	before := f.snapshot()
+	f.submit("a", batchJSON, 500)
+	require.Equal(t, before, f.snapshot())
+	f.exec("DROP TRIGGER skip_completion ON import_receipts")
 	f.router, events = f.loggingRouter(f.db.Config().Copy())
 	ids := f.submit("a", batchJSON, 201)
 	sibling := f.submit("b", batchJSON, 201)
@@ -552,4 +563,54 @@ func TestImportReceiptBindingPostgres(t *testing.T) {
 		t.Fatal("missing redacted receipt warning")
 	}
 	require.Empty(t, events)
+}
+
+func testMaximumBatch(t *testing.T) {
+	f := setupImport(t)
+	var items []string
+	for i := range 500 {
+		items = append(items, fmt.Sprintf(`{"title":"item %d","price_cents":%d,"photo_url":"photo %d"}`, 499-i, i, i))
+	}
+	body := `{"ads":[` + strings.Join(items, ",") + "]}"
+	// A BEFORE trigger can suppress a row without raising a database error.
+	f.exec(`CREATE FUNCTION skip_one() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN IF NEW.price_cents=250 THEN RETURN NULL; END IF; RETURN NEW; END $$;
+        CREATE TRIGGER skip_one BEFORE INSERT ON ads FOR EACH ROW EXECUTE FUNCTION skip_one()`)
+	before := f.snapshot()
+	f.submit("full", body, 500)
+	require.Equal(t, before, f.snapshot())
+	f.exec("DROP TRIGGER skip_one ON ads")
+	ids := f.submit("full", body, 201)
+	require.Len(t, ids, 500)
+	rows := f.rows()
+	require.Len(t, rows, 500)
+	stored := make(map[int64]persistedAd)
+	for _, row := range rows {
+		stored[row.ID] = row
+	}
+	for i, id := range ids {
+		require.Equal(t, persistedAd{id, fmt.Sprintf("item %d", 499-i), int64(i), fmt.Sprintf("photo %d", i), f.owner}, stored[id])
+	}
+	f.replay("full", body, ids)
+	f.countReceipts(1)
+}
+
+func testEmptyItem(t *testing.T) {
+	f := setupImport(t)
+	// A pre-validation receipt for {"ads":[null]} with key old-empty.
+	f.exec(`INSERT INTO import_receipts(owner_id,key_hash,request_hash,item_count,ad_ids,completed_at,result_hash)
+    VALUES($1,sha256('old-empty'::bytea),decode('ba845fdb0f4078a12c01fe294030798c54215a6a4e637e4d919d15f4bd5aea22','hex'),
+    1,'[9007199254740993]','2026-12-15T21:54:58.844997+01:00',
+    decode('cfb5994d2f0a2412d0249bcd5b5ef35ad9aadf544d3499e83aecd40ae95aaa7f','hex'))`, f.owner)
+	before, seq := f.snapshot(), f.sequence()
+	f.replay("old-empty", `{"ads":[{}]}`, []int64{firstGenerated})
+	f.replay("old-empty", `{"ads":[null]}`, []int64{firstGenerated})
+	f.submit("old-empty", batchJSON, 409)
+	for _, key := range []string{"", "new"} {
+		for _, item := range []string{`null`, `{}`, `{"title":"  ","price_cents":0}`} {
+			f.submit(key, `{"ads":[{"title":"bike"},`+item+`]}`, 400)
+		}
+	}
+	require.Equal(t, before, f.snapshot())
+	require.Equal(t, seq, f.sequence())
 }

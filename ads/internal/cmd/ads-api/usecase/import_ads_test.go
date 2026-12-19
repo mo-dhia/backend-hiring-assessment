@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/dao"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/domain"
@@ -23,9 +22,6 @@ type batchPool struct {
 }
 
 func (p batchPool) Begin(ctx context.Context) (dao.Tx, error) {
-	if ctx != p.tx.ctx {
-		panic("changed transaction context")
-	}
 	return p.tx, p.err
 }
 
@@ -34,18 +30,14 @@ type batchTx struct {
 	batch                   dao.ImportBatch
 	prior, result           []domain.AdID
 	reserveErr, completeErr error
-	ctx                     context.Context
 	history                 []string
-	inserted                []dao.CreateAdRequest
+	inserted                []domain.AdContent
 	insertErr, commitErr    error
 	afterInsert, atCommit   func()
 	onReceiptError          context.CancelFunc
 }
 
 func (tx *batchTx) ReserveImport(ctx context.Context, b dao.ImportBatch) ([]domain.AdID, error) {
-	if ctx != tx.ctx {
-		panic("changed reservation context")
-	}
 	tx.batch = b
 	tx.history = append(tx.history, "reserve")
 	if tx.reserveErr != nil && tx.onReceiptError != nil {
@@ -54,7 +46,7 @@ func (tx *batchTx) ReserveImport(ctx context.Context, b dao.ImportBatch) ([]doma
 	return tx.prior, tx.reserveErr
 }
 func (tx *batchTx) CompleteImport(ctx context.Context, b dao.ImportBatch, ids []domain.AdID) error {
-	if b != tx.batch || ctx != tx.ctx {
+	if b != tx.batch {
 		panic("changed import")
 	}
 	tx.result = ids
@@ -64,21 +56,13 @@ func (tx *batchTx) CompleteImport(ctx context.Context, b dao.ImportBatch, ids []
 	}
 	return tx.completeErr
 }
-func (tx *batchTx) CreateAd(ctx context.Context, r dao.CreateAdRequest) (domain.AdID, error) {
-	if tx.ctx != ctx {
-		panic("changed insert context")
-	}
+func (tx *batchTx) CreateAds(ctx context.Context, owner domain.UserID, items []domain.AdContent) ([]domain.AdID, error) {
 	tx.history = append(tx.history, "insert")
-	tx.inserted = append(tx.inserted, r)
-	if len(tx.inserted) == 2 {
-		if tx.afterInsert != nil {
-			tx.afterInsert()
-		}
-		if tx.insertErr != nil {
-			return 0, tx.insertErr
-		}
+	tx.inserted = items
+	if tx.afterInsert != nil {
+		tx.afterInsert()
 	}
-	return domain.AdID(10 - len(tx.inserted)), nil
+	return []domain.AdID{9, 8}, tx.insertErr
 }
 func (tx *batchTx) Commit() error {
 	tx.history = append(tx.history, "commit")
@@ -99,8 +83,8 @@ func (l receiptLog) Write(p []byte) (int, error) {
 func TestImportAds(t *testing.T) {
 	boom := errors.New("storage")
 	busy := usecase.ErrImportBusy
-	lock := fmt.Errorf("wrapped: %w", &pgconn.PgError{Code: "55P03"})
-	req := usecase.ImportAdsRequest{OwnerID: "owner", Ads: []usecase.ImportItem{{Title: "x", PriceCents: -1, PhotoURL: "p"}, {Title: "y"}}}
+	lock := fmt.Errorf("wrapped: %w", dao.ErrBusy)
+	req := usecase.ImportAdsRequest{OwnerID: "owner", Ads: []domain.AdContent{{Title: "x", PriceCents: -1, PhotoURL: "p"}, {Title: "y"}}}
 	for _, tc := range []struct {
 		name                        string
 		begin, insert, commit, want error
@@ -118,7 +102,7 @@ func TestImportAds(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			tx := &batchTx{ctx: ctx, insertErr: tc.insert, commitErr: tc.commit}
+			tx := &batchTx{insertErr: tc.insert, commitErr: tc.commit}
 			if tc.cancelAt == "insert" {
 				tx.afterInsert = cancel
 			}
@@ -126,11 +110,7 @@ func TestImportAds(t *testing.T) {
 				tx.atCommit = cancel
 			}
 			save := usecase.NewImportAdsFunc(batchPool{tx: tx, err: tc.begin}, slog.Default())
-			input := req
-			if tc.insert != nil {
-				input.Ads = append(input.Ads, usecase.ImportItem{Title: "never reached"})
-			}
-			ids, err := save(ctx, input)
+			ids, err := save(ctx, req)
 			require.ErrorIs(t, err, tc.want)
 			if tc.want == nil {
 				require.Equal(t, []domain.AdID{9, 8}, ids)
@@ -141,11 +121,11 @@ func TestImportAds(t *testing.T) {
 				require.Empty(t, tx.history)
 				return
 			}
-			require.Equal(t, []dao.CreateAdRequest{{OwnerID: "owner", Title: "x", PriceCents: -1, PhotoURL: "p"}, {OwnerID: "owner", Title: "y"}}, tx.inserted)
+			require.Equal(t, req.Ads, tx.inserted)
 			if tc.insert != nil || tc.cancelAt == "insert" {
-				require.Equal(t, []string{"insert", "insert", "rollback"}, tx.history)
+				require.Equal(t, []string{"insert", "rollback"}, tx.history)
 			} else {
-				require.Equal(t, []string{"insert", "insert", "commit", "rollback"}, tx.history)
+				require.Equal(t, []string{"insert", "commit", "rollback"}, tx.history)
 			}
 		})
 	}
@@ -168,7 +148,7 @@ func TestImportAds(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			tx := &batchTx{ctx: ctx, prior: tc.prior, reserveErr: tc.reserve, completeErr: tc.complete}
+			tx := &batchTx{prior: tc.prior, reserveErr: tc.reserve, completeErr: tc.complete}
 			if tc.want == dao.ErrBadReceipt || tc.want == dao.ErrImportConflict {
 				tx.onReceiptError = cancel
 			}
@@ -200,7 +180,7 @@ func TestImportAds(t *testing.T) {
 				return
 			}
 			require.Equal(t, []domain.AdID{9, 8}, tx.result)
-			want := []string{"reserve", "insert", "insert", "complete"}
+			want := []string{"reserve", "insert", "complete"}
 			if tc.complete == nil {
 				want = append(want, "commit")
 				require.Equal(t, tx.result, ids)
@@ -209,18 +189,18 @@ func TestImportAds(t *testing.T) {
 		})
 	}
 	// Moving a byte between fields or between adjacent items changes the batch.
-	digest := func(items ...usecase.ImportItem) [32]byte {
-		tx := &batchTx{ctx: t.Context(), prior: []domain.AdID{42}}
+	digest := func(items ...domain.AdContent) [32]byte {
+		tx := &batchTx{prior: []domain.AdID{42}}
 		input := keyed
 		input.Ads = items
-		_, err := usecase.NewImportAdsFunc(batchPool{tx: tx}, slog.Default())(tx.ctx, input)
+		_, err := usecase.NewImportAdsFunc(batchPool{tx: tx}, slog.Default())(t.Context(), input)
 		require.NoError(t, err)
 		return tx.batch.RequestHash
 	}
-	require.NotEqual(t, digest(usecase.ImportItem{Title: "ab", PhotoURL: "c"}),
-		digest(usecase.ImportItem{Title: "a", PhotoURL: "bc"}))
-	require.NotEqual(t, digest(usecase.ImportItem{PhotoURL: "ab"}, usecase.ImportItem{Title: "c"}),
-		digest(usecase.ImportItem{PhotoURL: "a"}, usecase.ImportItem{Title: "bc"}))
+	require.NotEqual(t, digest(domain.AdContent{Title: "ab", PhotoURL: "c"}),
+		digest(domain.AdContent{Title: "a", PhotoURL: "bc"}))
+	require.NotEqual(t, digest(domain.AdContent{PhotoURL: "ab"}, domain.AdContent{Title: "c"}),
+		digest(domain.AdContent{PhotoURL: "a"}, domain.AdContent{Title: "bc"}))
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	save := usecase.NewImportAdsFunc(nil, slog.Default())

@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"time"
@@ -72,6 +73,24 @@ func (d *DAO) runner() queryRunner {
 	return d.db
 }
 
+// A confirmed lock rejection is safe to retry even at commit. A lost
+// commit acknowledgement is ambiguous and must keep its original error.
+func lockError(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
+		return fmt.Errorf("%w: %w", adsdao.ErrBusy, err)
+	}
+	return err
+}
+
+// Before commit, cancellation can race database/sql's automatic rollback.
+func writeError(ctx context.Context, err error) error {
+	if ctx.Err() != nil && (errors.Is(err, sql.ErrTxDone) || errors.Is(err, driver.ErrBadConn)) {
+		return fmt.Errorf("%w: %w", adsdao.ErrBusy, err)
+	}
+	return lockError(err)
+}
+
 // Begin opens a READ COMMITTED transaction. Every call made on the returned Tx is part of it, and the caller must end it with Commit or Rollback.
 func (d *DAO) Begin(ctx context.Context) (adsdao.Tx, error) {
 	if d.tx != nil {
@@ -80,7 +99,7 @@ func (d *DAO) Begin(ctx context.Context) (adsdao.Tx, error) {
 
 	tx, err := d.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		return nil, fmt.Errorf("unable to begin transaction: %w", err)
+		return nil, fmt.Errorf("unable to begin transaction: %w", writeError(ctx, err))
 	}
 
 	return &DAO{db: d.db, tx: tx}, nil
@@ -93,7 +112,7 @@ func (d *DAO) Commit() error {
 	}
 
 	if err := d.tx.Commit(); err != nil {
-		return fmt.Errorf("unable to commit transaction: %w", err)
+		return fmt.Errorf("unable to commit transaction: %w", lockError(err))
 	}
 
 	return nil
@@ -114,10 +133,13 @@ func (d *DAO) Rollback() error {
 
 // SearchAds returns all ads matching the filters.
 func (d *DAO) SearchAds(ctx context.Context, req adsdao.SearchAdsRequest) ([]domain.Ad, error) {
+	if req.OwnerID != "" && !domain.ValidOwnerUUID(req.OwnerID) {
+		return nil, nil
+	}
 	const query = `
 		SELECT ` + adColumns + `
 		FROM ads
-		WHERE ($1 = '' OR user_id::text = $1)
+		WHERE ($1 = '' OR user_id = NULLIF($1, '')::uuid)
 		  AND ($2::bigint = 0 OR price_cents >= $2)
 		  AND ($3::bigint = 0 OR price_cents <= $3)
 		  AND ($4 = '' OR title ILIKE '%' || $4 || '%')`
@@ -202,7 +224,7 @@ func (d *DAO) CreateAd(ctx context.Context, req adsdao.CreateAdRequest) (domain.
 			return 0, fmt.Errorf("unable to create ad: %w", adsdao.ErrUnknownOwner)
 		}
 
-		return 0, fmt.Errorf("unable to create ad: %w", err)
+		return 0, fmt.Errorf("unable to create ad: %w", writeError(ctx, err))
 	}
 
 	return id, nil

@@ -36,6 +36,8 @@ type ManualQuota struct {
 
 // Tx is a Store scoped to an opened transaction.
 type Tx interface {
+	// CreateAds returns exactly one ID for each item, in request order.
+	CreateAds(ctx context.Context, owner domain.UserID, items []domain.AdContent) ([]domain.AdID, error)
 	// CheckManualQuota locks the owner until the transaction ends.
 	CheckManualQuota(ctx context.Context, owner domain.UserID) (ManualQuota, error)
 	// RecordManualPublication follows CreateAd. Pass the exact CheckedAt from
@@ -68,6 +70,8 @@ type CreateAdRequest struct {
 }
 
 const (
+	// ErrBusy reports a rejected write whose transaction cannot have committed.
+	ErrBusy sentinelError = "write unavailable"
 	// ErrNotFound is returned when no ad matches the requested identifiers.
 	ErrNotFound sentinelError = "ad not found"
 	// ErrUnknownOwner is returned when an ad references a user that does not exist.

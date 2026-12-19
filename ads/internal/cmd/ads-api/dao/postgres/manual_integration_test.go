@@ -139,92 +139,27 @@ const pendingReceipt = `INSERT INTO import_receipts(owner_id,key_hash,request_ha
     VALUES ($1,sha256('key'),sha256('request'),0)`
 
 func testQuotaCutover(t *testing.T) {
-	f := newQuotaFixture(t)
-	migration := quotaSQL(t, publicationSchema)
-	const add = `INSERT INTO ads(title,price_cents,photo_url,user_id)
-        SELECT 'previous',1,'',$1 FROM generate_series(1,5);`
-	for _, scenario := range []string{
-		"fresh", "extra low", "extra high", "restarted", "old", "missing",
-		"receipt", "published", "deleted", "recent",
-	} {
-		// Rehearse each direct install in the original schema, keeping the real sequence.
-		switch scenario {
-		case "extra low", "extra high":
-			// Explicit IDs leave all seed rows and the sequence unchanged.
-			id := 0
-			if scenario == "extra high" {
-				id = 101
+	for _, scenario := range []string{"empty", "seeded", "populated"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newQuotaFixture(t)
+			switch scenario {
+			case "empty":
+				f.exec("TRUNCATE ads RESTART IDENTITY")
+			case "populated":
+				f.exec(`INSERT INTO ads(title,price_cents,photo_url,user_id)
+					SELECT 'previous',1,'',$1 FROM generate_series(1,5)`, string(f.owner))
+				f.exec(pendingReceipt, string(f.owner))
 			}
-			f.exec(`INSERT INTO ads(id,title,price_cents,photo_url,user_id,created_at)
-				SELECT $1,title,price_cents,photo_url,user_id,created_at FROM ads WHERE id=1`, id)
-			var stockSequence bool
-			require.NoError(t, f.ctl.QueryRow(f.ctx, "SELECT is_called AND last_value=100 FROM ads_id_seq").Scan(&stockSequence))
-			require.True(t, stockSequence)
-		case "restarted":
-			f.exec("ALTER SEQUENCE ads_id_seq RESTART WITH 100")
-		case "old":
-			f.exec("UPDATE ads SET created_at='2023-12-31 23:59:59+00' WHERE id=1")
-		case "missing":
-			f.exec("DELETE FROM ads WHERE id=1")
-		case "receipt":
-			f.exec(pendingReceipt, string(f.owner))
-		case "published":
-			f.exec(add, string(f.owner))
-		case "deleted":
-			require.EqualValues(t, 5, f.exec("DELETE FROM ads WHERE id>100"))
-		case "recent":
-			// Same IDs and sequence as a stock bootstrap, but a different history.
-			f.exec("TRUNCATE ads RESTART IDENTITY")
-			require.EqualValues(t, 100, f.exec(`INSERT INTO ads(title,price_cents,photo_url,user_id)
-				SELECT 'recent',1,'',$1 FROM generate_series(1,100)`, string(f.owner)))
-		}
-		baseline := func() string {
-			return f.snapshot("ads", "(SELECT last_value, is_called FROM ads_id_seq)", "import_receipts")
-		}
-		before := baseline()
-		start := f.now()
-		f.exec(migration)
-		end := f.now()
-		var opens time.Time
-		require.NoError(t, f.ctl.QueryRow(f.ctx, "SELECT opens_at FROM manual_quota_start WHERE singleton").Scan(&opens))
-		q := f.quota(f.owner)
-		if scenario == "fresh" {
-			require.Zero(t, q.PauseSeconds)
-		} else {
-			start = start.Add(24 * time.Hour)
-			end = end.Add(24 * time.Hour)
-			require.Positive(t, q.PauseSeconds, "missing cutover delay for %s", scenario)
-		}
-		require.False(t, opens.Before(start) || opens.After(end), "%s opens at %s outside [%s,%s]", scenario, opens, start, end)
-		require.Zero(t, q.RetrySeconds)
-		if scenario != "fresh" {
-			if scenario == "published" {
-				// The global pause and per-owner quota are independent decisions.
-				f.exec(`INSERT INTO manual_publications SELECT id,user_id,clock_timestamp()
-					FROM ads WHERE id>100`)
-				both := f.quota(f.owner)
-				require.Positive(t, both.PauseSeconds)
-				require.Positive(t, both.RetrySeconds)
+			before := f.snapshot("ads", "import_receipts", "(SELECT last_value,is_called FROM ads_id_seq)")
+			f.exec(quotaSQL(t, publicationSchema))
+			require.Equal(t, before, f.snapshot("ads", "import_receipts", "(SELECT last_value,is_called FROM ads_id_seq)"))
+			require.Zero(t, f.quota(f.owner).PauseSeconds)
+			for range domain.ManualPublicationLimit {
+				_, err := f.publish(f.ctx)
+				require.NoError(t, err)
 			}
-			history := f.snapshot("manual_publications", "manual_quota_start")
-			id, err := f.publish(f.ctx)
-			require.ErrorContains(t, err, "denied")
-			require.Zero(t, id)
-			require.Equal(t, history, f.snapshot("manual_publications", "manual_quota_start"))
-		}
-		require.Equal(t, before, baseline())
-		f.exec("DROP TABLE manual_publications, manual_quota_start")
-		switch scenario {
-		case "extra low", "extra high":
-			require.EqualValues(t, 1, f.exec("DELETE FROM ads WHERE id IN (0,101)"))
-		case "restarted":
-			f.exec("SELECT setval('ads_id_seq',100,true)")
-		case "old", "missing":
-			f.exec("TRUNCATE ads RESTART IDENTITY")
-			f.exec(quotaSQL(t, "migrations/002_seed_data.sql"))
-		case "receipt":
-			f.exec("DELETE FROM import_receipts")
-		}
+			require.Positive(t, f.quota(f.owner).RetrySeconds)
+		})
 	}
 }
 

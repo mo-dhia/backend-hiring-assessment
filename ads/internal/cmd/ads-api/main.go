@@ -16,6 +16,9 @@ import (
 )
 
 func main() {
+	// The supplied user client has no transport option. Set the process
+	// limits once, before starting any clients in the ads executable.
+	http.DefaultTransport = identityTransport(http.DefaultTransport)
 	if err := run(httpserver.Run); err != nil {
 		slog.Error("api stopped", "error", err)
 		os.Exit(1)

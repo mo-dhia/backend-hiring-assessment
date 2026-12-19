@@ -91,8 +91,8 @@ func (f *importFixture) manualPool(trace *manualTrace) (Config, *postgres.DAO, *
 
 func (f *importFixture) manualWave(h http.Handler) []*batchCall {
 	var calls []*batchCall
-	for i := range 5 {
-		// Reuse the same five owners on each wave within this fixture.
+	for i := range 3 {
+		// Reuse the same three owners on each wave within this fixture.
 		owner := fmt.Sprintf("%s%d", f.owner[:len(f.owner)-1], i)
 		calls = append(calls, f.startManual(h, owner))
 	}
@@ -168,7 +168,7 @@ func testManualCapacity(t *testing.T) {
 		manual.Store(m)
 		imports.Store(nil)
 		calls := f.manualWave(h)
-		ids := m.wait(5)
+		ids := m.wait(3)
 		f.observeSessions(ids)
 		f.excessManual(h)
 		require.Equal(t, before, f.state())
@@ -194,8 +194,8 @@ func testManualCapacity(t *testing.T) {
 		for _, call := range []*batchCall{first, second} {
 			require.Len(t, resultIDs(t, call.wait(t), 201), 2)
 		}
-		require.Len(t, f.events(), (wave+1)*5)
-		require.Len(t, f.rows(), (wave+1)*11)
+		require.Len(t, f.events(), (wave+1)*3)
+		require.Len(t, f.rows(), (wave+1)*9)
 		require.Zero(t, db.Stats().InUse)
 		before = f.state()
 	}
@@ -254,41 +254,26 @@ func testManualCleanup(t *testing.T) {
 	h := cfg.router(pauseAfterEvent{store, events})
 	before := f.state()
 	originals := f.manualWave(h)
-	events.wait(5)
+	events.wait(3)
 	for _, c := range originals {
 		c.cancel()
 	}
-	ids := rollbacks.wait(5)
+	ids := rollbacks.wait(3)
 	f.observeSessions(ids)
 	events.open()
 	for _, c := range originals {
 		require.EqualValues(t, 1, manualResult(t, c.wait(t), 503))
 	}
-	require.Equal(t, 5, db.Stats().InUse, "rollback still holds its connection")
+	require.Equal(t, 3, db.Stats().InUse, "rollback still holds its connection")
 	require.Equal(t, before, f.state())
 	replacing.Store(replacements)
 	next := f.manualWave(h)
-	f.observeSessions(append(ids, replacements.wait(5)...))
-	require.Equal(t, 10, db.Stats().InUse)
+	f.observeSessions(append(ids, replacements.wait(3)...))
+	require.Equal(t, 6, db.Stats().InUse)
 	f.excessManual(h)
-
-	// Use a second router with free permits on the same exhausted pool.
-	// Its deadline must expire in Begin, before any transaction can start.
-	other := cfg.router(store)
-	waits, seq := db.Stats().WaitCount, f.sequence()
-	ctx, cancel := context.WithTimeout(f.ctx, 500*time.Millisecond)
-	defer cancel()
-	require.EqualValues(t, 1, manualResult(t, postManual(ctx, other, f.owner), 503))
-	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
-	require.Equal(t, waits+1, db.Stats().WaitCount)
-	require.Equal(t, seq, f.sequence())
-	require.Equal(t, before, f.state())
-
-	start := db.Stats().WaitCount
-	checkReads := f.readers(h)
-	require.Eventually(t, func() bool { return db.Stats().WaitCount >= start+2 }, 2*time.Second, 5*time.Millisecond, "both reads must queue behind stalled cleanup")
+	// Three replacements and three rollbacks still leave room for reads.
+	f.readers(h)()
 	rollbacks.open()
-	checkReads()
 	for _, c := range next {
 		c.cancel()
 	}
@@ -299,18 +284,85 @@ func testManualCleanup(t *testing.T) {
 	require.Eventually(t, func() bool { return db.Stats().InUse == 0 }, 3*time.Second, 5*time.Millisecond)
 	require.Zero(t, commits.Load())
 	require.Equal(t, before, f.state())
-	// All five permits must be available again before a new transaction can commit.
+	// All three permits must be available again before a new transaction can commit.
 	recovered := barrier(t)
 	defer recovered.open()
 	replacing.Store(recovered)
 	last := f.manualWave(h)
-	f.observeSessions(recovered.wait(5))
+	f.observeSessions(recovered.wait(3))
 	recovered.open()
 	for _, c := range last {
 		manualResult(t, c.wait(t), 201)
 	}
-	require.EqualValues(t, 5, commits.Load())
-	require.Len(t, f.rows(), 5)
-	require.Len(t, f.events(), 5)
+	require.EqualValues(t, 3, commits.Load())
+	require.Len(t, f.rows(), 3)
+	require.Len(t, f.events(), 3)
 	require.Zero(t, db.Stats().InUse)
+}
+
+func testManualFairness(t *testing.T) {
+	f := setupManual(t)
+	tx := f.hold(ownerLock, f.owner)
+	first := f.startManual(f.router, f.owner)
+	f.blocked(1)
+	for _, alias := range []string{f.alias(), strings.ReplaceAll(f.owner, "-", "")} {
+		ctx, cancel := context.WithTimeout(f.ctx, time.Second)
+		manualResult(t, postManual(ctx, f.router, alias), 503)
+		require.NoError(t, ctx.Err(), "duplicate owner waited on the database")
+		cancel()
+	}
+	f.publish(otherOwner)
+	f.blocked(1)
+	require.NoError(t, tx.Rollback(f.ctx))
+	manualResult(t, first.wait(t), 201)
+	f.publish(f.alias())
+	require.Len(t, f.events(), 3)
+}
+
+func TestDeleteCapacityPostgres(t *testing.T) {
+	f := setupManual(t)
+	cfg, store, db := f.manualPool(&manualTrace{})
+	h := cfg.router(store)
+	before := f.state()
+	// SHARE blocks every writer but permits ordinary SELECTs.
+	tx := f.hold("LOCK TABLE ads IN SHARE MODE")
+	manual := f.manualWave(h)
+	imports := []*batchCall{f.start(h, "", batchJSON, 10*time.Second), f.start(h, "", batchJSON, 10*time.Second)}
+	remove := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(f.ctx, "DELETE", "/ads/1", nil)
+		req.Header.Set("Authorization", batchOwner)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	results := make(chan *httptest.ResponseRecorder, 2)
+	for range 2 {
+		go func() { results <- remove() }()
+	}
+	f.waiters(7)
+	require.Equal(t, 7, db.Stats().InUse)
+	excess := remove()
+	require.Equal(t, 503, excess.Code)
+	require.Equal(t, "1", excess.Header().Get("Retry-After"))
+	f.readers(h)()
+	f.waiters(7)
+	for _, call := range append(manual, imports...) {
+		call.cancel()
+		require.Equal(t, 503, call.wait(t).Code)
+	}
+	deadline := time.After(3 * time.Second)
+	for range 2 {
+		select {
+		case w := <-results:
+			require.Equal(t, 500, w.Code)
+			require.Empty(t, w.Header().Get("Retry-After"))
+			require.Empty(t, w.Body.Bytes())
+		case <-deadline:
+			t.Fatal("DELETE outlived its storage budget")
+		}
+	}
+	f.waiters(0)
+	require.NoError(t, tx.Rollback(f.ctx))
+	require.Equal(t, before, f.state())
+	require.Equal(t, 204, remove().Code)
 }

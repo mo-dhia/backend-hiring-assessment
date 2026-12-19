@@ -29,6 +29,7 @@ func TestManualQuotaPostgres(t *testing.T) {
 	t.Run("failures", testManualFailures)
 	t.Run("contention", testManualContention)
 	t.Run("delayed_commit", testDelayedCommit)
+	t.Run("fairness", testManualFairness)
 	t.Run("capacity", testManualCapacity)
 	t.Run("canceled_cleanup", testManualCleanup)
 }
@@ -51,8 +52,6 @@ func setupManual(t *testing.T) *importFixture {
 	data, err := os.ReadFile("dao/postgres/migrations/004_manual_publications.sql")
 	require.NoError(t, err)
 	f.exec(string(data))
-	// Only in this isolated schema, simulate the end of the upgrade pause.
-	f.exec("UPDATE manual_quota_start SET opens_at='epoch'")
 	return f
 }
 

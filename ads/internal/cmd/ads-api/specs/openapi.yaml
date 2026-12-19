@@ -7,7 +7,7 @@ info:
     Send GET, HEAD and DELETE without a request body. On HTTP/1 the server
     closes the connection after replying if it leaves a body unread.
     This includes writes rejected before the upload finishes.
-  version: "1.6.0"
+  version: "1.7.0"
 
 servers:
   - url: http://localhost:8080
@@ -26,18 +26,19 @@ paths:
   /ads:
     get:
       summary: List ads
+      description: Returns every match with no guaranteed order. No seller lookup is performed.
       operationId: listAds
       tags: [ads]
       parameters:
         - name: title
           in: query
-          description: Case-insensitive substring match on the ad title.
+          description: Case-insensitive PostgreSQL pattern within the title. % matches any string and _ matches one character.
           schema:
             type: string
           example: bike
         - name: user_id
           in: query
-          description: Filter ads belonging to this owner.
+          description: Match the owner UUID regardless of case, braces or optional hyphens. Invalid UUIDs match no ads.
           schema:
             type: string
           example: "00000000-0000-0000-0000-000000000001"
@@ -73,7 +74,7 @@ paths:
       description: |
         Supply the owner's UUID in Authorization. Send one JSON object, up to
         1 MiB including whitespace, within 10 seconds. All three fields are
-        required. Empty strings and zero are valid. Null and embedded NUL
+        required. With zero cents, supply a nonblank title or photo. Null and NUL
         characters are invalid. Omit Idempotency-Key and disable automatic
         retries. The server ignores that key on this route.
 
@@ -82,7 +83,8 @@ paths:
         database publication timestamp recorded just before commit, even
         if deleted or the reply is lost. Imports are independent. Upload
         and storage share a 10-second deadline. Earlier deadlines win.
-        Error bodies are empty. A 500 or lost response can mean the ad
+        Each process admits three concurrent manual writes, at most one per owner.
+        Additional attempts receive 503. A 500 or lost response can mean the ad
         was published. Check the outcome before sending it again.
       tags: [ads]
       security:
@@ -160,7 +162,8 @@ paths:
         A lost reply or commit error can leave a completed batch in storage.
         Without a key, reconcile before resubmitting to avoid duplicates.
         The API checks the caller header, capacity, key and declared size
-        in that order. It validates the whole batch before writing.
+        in that order. A matching historical receipt still replays before
+        the blank-ad check.
       parameters:
         - in: header
           name: Idempotency-Key
@@ -194,7 +197,7 @@ paths:
         "201":
           description: |
             IDs in request order, including on replay. Empty batches return
-            an empty array. Only unkeyed empty batches accept any nonblank owner.
+            an empty array. Every batch requires a valid owner UUID.
           content:
             application/json:
               schema:
@@ -205,7 +208,7 @@ paths:
           description: |
             Invalid or trailing input, unknown fields, embedded NUL, an
             invalid value, a repeated or invalid key, or an invalid owner
-            UUID on a keyed or nonempty batch.
+            UUID. New batches cannot contain blank ads.
             No ads were saved. The response has no body.
         "401":
           description: The Authorization header is missing or blank. The response has no body.
@@ -214,7 +217,7 @@ paths:
         "409":
           description: The owner already used this key with different ad values or order.
         "413":
-          description: The request exceeds 1 MiB or 500 ads.
+          description: The request exceeds 1 MiB or contains a complete 501st value, even if later input is malformed.
         "500":
           description: A storage error occurred. The commit outcome may be unknown.
         "503":
@@ -258,11 +261,8 @@ paths:
       operationId: headAd
       tags: [ads]
       description: |
-        HEAD runs the same handler as GET. A matching ad can use a seller
-        lookup slot and wait up to IDENTITY_TIMEOUT unless the caller's
-        deadline comes first. A failed seller lookup or a full pool still
-        returns 200. Invalid IDs, missing ads and database errors skip the
-        seller lookup. All responses have an empty body.
+        Checks the ad in storage without contacting the user service.
+        The response omits the body and its calculated Content-Length.
 
         Use GET /health for a liveness check without either lookup.
       responses:
@@ -305,7 +305,16 @@ paths:
         "404":
           description: The ad is absent, the caller does not own it, or the caller UUID is invalid.
         "500":
-          description: Unexpected server error.
+          description: Storage error or two-second deadline exceeded. The outcome may be unknown.
+        "503":
+          description: Both delete slots are in use. The request did not reach storage.
+          headers:
+            Retry-After:
+              required: true
+              description: Seconds to wait before retrying.
+              schema:
+                type: integer
+                enum: [1]
 
 components:
   securitySchemes:
@@ -389,10 +398,10 @@ components:
       nullable: true
       additionalProperties: false
       description: |
-        All three fields are optional. Use each name at most once.
-        Missing or null strings default to an empty string, and a missing
-        or null price defaults to zero. A null item or an empty object
-        creates one ad with all three defaults.
+        New ads need a nonblank title or photo, or a nonzero price.
+        Missing or null fields default to empty strings and zero.
+        A null item or empty object can replay a matching legacy receipt.
+        In a new batch either one makes the entire request fail with 400.
       properties:
         title:
           type: string

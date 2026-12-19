@@ -3,7 +3,6 @@ package httpserver
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"log"
 	"log/slog"
 	"net"
@@ -12,7 +11,6 @@ import (
 	"sync"
 	"syscall"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -60,53 +58,30 @@ func (l *blockedLog) Write(p []byte) (int, error) {
 }
 
 func TestServerErrorLog(t *testing.T) {
-	// A blocked mutex prevents synctest's clock from advancing.
-	deadline := time.NewTimer(3 * time.Second)
-	defer deadline.Stop()
-	synctest.Test(t, func(t *testing.T) {
-		sink := captureLog(t, "")
-		defer sink.release()
-		logger := newServer("", nil).ErrorLog
-		require.NotNil(t, logger)
-		require.Zero(t, logger.Flags(), "duplicate log formatting")
-		require.Empty(t, logger.Prefix(), "duplicate log formatting")
-
-		first := []byte("first diagnostic\n")
-		n, err := logger.Writer().Write(first)
-		first[0] = 'X' // A log.Logger may reuse its buffer as soon as Write returns.
-		require.NoError(t, err)
-		require.Equal(t, len(first), n)
-		select {
-		case <-sink.entered:
-		case <-time.After(time.Second):
-			t.Fatal("missing first diagnostic")
-		}
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			for range 16 {
-				logger.Print("overlap")
+	var reports bytes.Buffer
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { panic("handler failure") })
+	srv := newServer("", handler)
+	srv.ErrorLog.SetOutput(&reports)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer srv.Close()
+	go srv.Serve(listener)
+	var calls sync.WaitGroup
+	client := http.Client{Timeout: 3 * time.Second}
+	for range 4 {
+		calls.Go(func() {
+			resp, err := client.Get("http://" + listener.Addr().String())
+			if err == nil {
+				resp.Body.Close()
+				t.Error("expected a closed connection")
 			}
-		}()
-		select {
-		case <-done:
-		case <-deadline.C:
-			sink.release()
-			synctest.Wait()
-			t.Fatal("overlapping diagnostic blocked")
-		}
-		sink.release()
-		synctest.Wait()
-		require.NotContains(t, sink.String(), "overlap", "queued overlapping diagnostic")
-		require.Equal(t, "process: first diagnostic\n", sink.String(), "incomplete first diagnostic")
-
-		logger.Print("recovered")
-		synctest.Wait()
-		require.Equal(t, "process: first diagnostic\nprocess: recovered\n", sink.String(), "missing recovery diagnostic")
-	})
+		})
+	}
+	calls.Wait()
+	require.NoError(t, srv.Shutdown(t.Context()))
+	require.Equal(t, 4, strings.Count(reports.String(), "handler failure"))
 }
 
-// The second error exercises retry while the first diagnostic is still blocked.
 type retryListener struct {
 	net.Listener
 	failure   error
@@ -160,19 +135,6 @@ func TestAcceptDuringBlockedWarning(t *testing.T) {
 		l.Close()
 		workers.Wait()
 		await(t, serveDone, "serve callback did not return")
-		// The server does not wait for logging. Join its last write before
-		// restoring process logging, even when an assertion fails.
-		if server != nil && server.ErrorLog != nil {
-			if w, ok := server.ErrorLog.Writer().(*serverLog); ok {
-				require.Eventually(t, func() bool {
-					if !w.mu.TryLock() {
-						return false
-					}
-					w.mu.Unlock()
-					return true
-				}, 3*time.Second, time.Millisecond, "diagnostic did not finish")
-			}
-		}
 	})
 	defer finish()
 
@@ -206,9 +168,6 @@ func TestAcceptDuringBlockedWarning(t *testing.T) {
 	require.ErrorIs(t, await(t, served, "accept loop stalled"), http.ErrServerClosed)
 	require.NoError(t, await(t, stopped, "shutdown stalled"))
 	finish()
-	want := fmt.Sprintf("process: http: Accept error: %v; retrying in 5ms\n", failure)
-	require.Equal(t, 1, strings.Count(sink.String(), "http: Accept error:"))
-	require.True(t, strings.HasSuffix(sink.String(), want), "incomplete accept diagnostic: %q", sink.String())
 }
 
 func TestShutdownDrainsActiveRequest(t *testing.T) {

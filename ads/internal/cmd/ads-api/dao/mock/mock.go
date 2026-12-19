@@ -98,3 +98,9 @@ func (m *Mock) CheckManualQuota(ctx context.Context, owner domain.UserID) (adsda
 func (m *Mock) RecordManualPublication(ctx context.Context, id domain.AdID, owner domain.UserID, checkedAt time.Time) error {
 	return m.Called(ctx, id, owner, checkedAt).Error(0)
 }
+
+func (m *Mock) CreateAds(ctx context.Context, owner domain.UserID, items []domain.AdContent) ([]domain.AdID, error) {
+	args := m.Called(ctx, owner, items)
+	ids, _ := args.Get(0).([]domain.AdID)
+	return ids, args.Error(1)
+}
