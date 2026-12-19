@@ -31,6 +31,10 @@ required=(
   TestHandlerListAds/invalid_query
   TestEarlyWriteRejection/routing
   TestEarlyWriteRejection/uploads
+  TestVerifierConfig
+  TestIntrospect
+  TestIntrospectHTTPS
+  TestIntrospectCapacity
 )
 
 check_results() {
