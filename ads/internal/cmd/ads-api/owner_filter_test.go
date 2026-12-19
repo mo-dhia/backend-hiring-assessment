@@ -1,7 +1,7 @@
 package main
 
 import (
-	"fmt"
+	"encoding/json"
 	"net/http/httptest"
 	"net/url"
 	"strings"
@@ -12,20 +12,38 @@ import (
 
 func TestOwnerFiltersPostgres(t *testing.T) {
 	f := setupManual(t)
-	id := f.publish(strings.ToUpper(f.owner))
-	list := func(params string) string {
+	f.exec("DELETE FROM ads")
+	lamp := f.publish(strings.ToUpper(f.owner))
+	bike := f.publish(manualOwner())
+	f.exec("UPDATE ads SET title = 'vélo' WHERE id = $1", bike)
+
+	check := func(params string, want ...int64) {
+		t.Helper()
 		w := httptest.NewRecorder()
 		f.router.ServeHTTP(w, httptest.NewRequestWithContext(f.ctx, "GET", "/ads?"+params, nil))
-		require.Equal(t, 200, w.Code)
-		return w.Body.String()
+		require.Equal(t, 200, w.Code, params)
+		var result struct{ Ads []struct{ ID int64 } }
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
+		require.NotNil(t, result.Ads)
+		var ids []int64
+		for _, ad := range result.Ads {
+			ids = append(ids, ad.ID)
+		}
+		require.ElementsMatch(t, want, ids, params)
 	}
+	check("", lamp, bike)
+	check("user_id=", lamp, bike)
+	check("user_id=bad")
 	for _, owner := range []string{f.owner, strings.ToUpper(f.owner), f.alias(), strings.ReplaceAll(f.owner, "-", "")} {
-		items := list("user_id=" + url.QueryEscape(owner))
-		require.Equal(t, 1, strings.Count(items, `"id":`))
-		require.Contains(t, items, fmt.Sprintf(`"id":%d`, id))
+		check("user_id="+url.QueryEscape(owner), lamp)
 	}
-	require.JSONEq(t, `{"ads":[]}`, list("user_id=bad"))
-	for _, pattern := range []string{"l_mp", "l%p"} {
-		require.Contains(t, list("title="+url.QueryEscape(pattern)), `"title":"lamp"`)
+	check("title=l_mp", lamp)
+	check("title=l%25p", lamp)
+	check("title=v%C3%A9lo", bike)
+	for _, query := range []string{"title=v%E9lo", "title=x%00"} {
+		w := httptest.NewRecorder()
+		f.router.ServeHTTP(w, httptest.NewRequestWithContext(f.ctx, "GET", "/ads?"+query, nil))
+		require.Equal(t, 400, w.Code, query)
+		require.Empty(t, w.Body.Bytes())
 	}
 }

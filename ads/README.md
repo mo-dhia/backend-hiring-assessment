@@ -20,9 +20,13 @@ A malformed signed 64-bit ID gives `400`, a missing ad `404` and a database fail
 
 `GET /ads` returns `{"ads":[...]}` without seller names. It returns all matches, with no guaranteed order. Keep broad queries to small datasets.
 
-- `user_id` matches UUID values. Case, braces and optional group separators are equivalent. An invalid UUID matches nothing.
-- `title` uses a case-insensitive PostgreSQL pattern. `%` matches any string and `_` one character. Encode a percent sign as `%25` in a URL.
+- Omit `user_id` or leave it empty to include all owners. UUID case, braces and optional group separators are equivalent. A nonempty invalid UUID matches nothing.
+- `title` uses a case-insensitive PostgreSQL pattern. `%` matches any string and `_` one character. Encode a percent sign as `%25` and a semicolon as `%3B`. Use UTF-8, for example `/ads?title=v%C3%A9lo` for vélo.
 - `min_price_cents` and `max_price_cents` are inclusive signed 64-bit integers. An omitted, empty or zero bound is inactive. Reversed active bounds match nothing. Malformed or overflowing numbers give `400`. See the [price decision](price-contract.md).
+
+GET and HEAD use the first value of each filter and ignore unfamiliar names. Since 1.7.1, the list handler returns an empty `400` for bad percent escapes, raw semicolons or too many parameters, even if only a tracking parameter is malformed. Earlier versions could silently drop filters. The handler also rejects a NUL or invalid UTF-8 in the selected title with `400`.
+
+An oversized request can hit a proxy or HTTP server limit before it reaches the list handler. For example, the bundled server can return `431` for a very long request line.
 
 ## Publish an ad
 

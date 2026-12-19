@@ -56,6 +56,9 @@ func TestPriceFiltersPostgres(t *testing.T) {
 	check("min_price_cents=&max_price_cents=", all)
 	check("min_price_cents=0&max_price_cents=0", all)
 	check("min_price_cents=1&max_price_cents=-1", []item{})
+	check("max_price_cents=%ZZ", nil)
+	check("min_price_cents=1;max_price_cents=1", nil)
+	check("min_price_cents=1&max_price_cents=%ZZ", nil)
 	for i, bound := range prices {
 		if bound == 0 {
 			continue
