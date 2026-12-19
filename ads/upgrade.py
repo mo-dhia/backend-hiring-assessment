@@ -42,23 +42,38 @@ END $$;
 """
 
 
-# Require migration 003 before adding manual history, even when the volume
-# has never received a keyed import.
+# A reservation supplies only the first four columns. The remaining three
+# must start NULL, and completion must retain the timestamp used in the hash.
 CHECK_RECEIPTS = """
-SELECT import_result_v1(owner_id,key_hash,request_hash,item_count,completed_at,ad_ids) = result_hash
-FROM public.import_receipts LIMIT 0;
 DO $$
+DECLARE
+    receipts regclass := to_regclass('public.import_receipts');
 BEGIN
-    IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.import_receipts'::regclass
+    IF NOT EXISTS (SELECT FROM pg_class WHERE oid=receipts AND relkind='r')
+       OR NOT EXISTS (
+           SELECT FROM pg_attribute
+           WHERE attrelid=receipts AND attnum > 0 AND NOT attisdropped
+           HAVING bool_and(atttypmod=-1 AND NOT atthasdef AND attidentity='' AND attgenerated='')
+              AND array_agg(attname || ':' || atttypid::regtype || ':' || attnotnull ORDER BY attnum)
+                  = ARRAY['owner_id:uuid:true','key_hash:bytea:true','request_hash:bytea:true',
+                          'item_count:integer:true','ad_ids:jsonb:false',
+                          'completed_at:timestamp with time zone:false','result_hash:bytea:false'])
+       OR NOT EXISTS (
+           SELECT FROM pg_proc
+           WHERE oid=to_regprocedure('public.import_result_v1(uuid,bytea,bytea,integer,timestamptz,jsonb)')
+             AND prokind='f' AND NOT proretset AND prorettype='bytea'::regtype)
+       OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid=receipts
                    AND contype='p' AND pg_get_constraintdef(oid)='PRIMARY KEY (owner_id, key_hash)')
-       OR NOT EXISTS (SELECT FROM pg_index WHERE indrelid='public.import_receipts'::regclass
-                      AND indexrelid='public.import_receipts_completed'::regclass
+       OR NOT EXISTS (SELECT FROM pg_index WHERE indrelid=receipts
+                      AND indexrelid=to_regclass('public.import_receipts_completed')
                       AND indisvalid AND indisready AND indislive AND NOT indisunique
                       AND pg_get_indexdef(indexrelid) LIKE
                           '% USING btree (completed_at) WHERE (completed_at IS NOT NULL)') THEN
         RAISE EXCEPTION 'missing or incompatible migration 003';
     END IF;
 END $$;
+SELECT public.import_result_v1(owner_id,key_hash,request_hash,item_count,completed_at,ad_ids) = result_hash
+FROM public.import_receipts LIMIT 0;
 """
 
 # Retain the conservative behavior for existing scripts without --start-now.

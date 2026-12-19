@@ -51,6 +51,68 @@ def start():
     return api
 
 
+def sql(statement):
+    return compose("exec", "-T", DB, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
+                   "-U", "ads", "-d", "ads", "-c", statement)
+
+
+def snapshot():
+    # Select the original fields even while the test adds a column.
+    return sql("""
+        SELECT * FROM ads ORDER BY id;
+        SELECT owner_id, key_hash, request_hash, item_count, ad_ids, completed_at, result_hash
+        FROM import_receipts ORDER BY owner_id, key_hash;
+        SELECT last_value, is_called FROM ads_id_seq;
+    """)
+
+
+def check_receipts(command):
+    # A known completion time distinguishes replay from recreating an empty receipt.
+    sql(f"""
+        WITH batch AS (
+            SELECT '{OWNER}'::uuid AS owner, sha256('legacy'::bytea) AS key,
+                   sha256('import-request-v1'::bytea || int8send(0::bigint)) AS digest,
+                   '2026-01-01 12:00:00+00'::timestamptz AS ts
+        )
+        INSERT INTO import_receipts
+        SELECT owner, key, digest, 0, '[]', ts, import_result_v1(owner,key,digest,0,ts,'[]')
+        FROM batch;
+    """)
+    assert sql("SELECT count(*), count(result_hash) FROM import_receipts") == "1|1"
+    before = snapshot()
+
+    def refuse(change, restore):
+        sql(change)
+        result = subprocess.run(command, text=True, capture_output=True, timeout=150)
+        assert result.returncode and "missing or incompatible migration 003" in result.stderr, (change, result)
+        assert sql("""SELECT to_regclass('manual_publications') IS NULL
+                         AND to_regclass('manual_quota_start') IS NULL""") == "t", change
+        assert snapshot() == before, change
+        sql(restore)
+
+    alter = "ALTER TABLE import_receipts "
+    for field in ("ad_ids", "completed_at", "result_hash"):
+        column = alter + f"ALTER COLUMN {field} "
+        refuse(column + "SET NOT NULL", column + "DROP NOT NULL")
+    refuse(alter + "ALTER ad_ids SET DEFAULT '[]'", alter + "ALTER ad_ids DROP DEFAULT")
+    refuse(alter + "ALTER item_count ADD GENERATED ALWAYS AS IDENTITY", alter + "ALTER item_count DROP IDENTITY")
+    refuse(alter + "ALTER completed_at TYPE timestamptz(0)", alter + "ALTER completed_at TYPE timestamptz")
+    refuse(alter + "ADD extra int NOT NULL DEFAULT 0; " + alter + "ALTER extra DROP DEFAULT",
+           alter + "DROP extra")
+
+    args = "(uuid,bytea,bytea,integer,timestamptz,jsonb)"
+    function = "import_result_v1" + args
+    # Both replacements still allow the old zero-row comparison with a bytea.
+    sql("CREATE DOMAIN digest_type AS bytea")
+    for returns in ("SETOF bytea", "digest_type"):
+        refuse(f"ALTER FUNCTION {function} RENAME TO saved_result; "
+               f"CREATE FUNCTION {function} RETURNS {returns} LANGUAGE sql AS 'SELECT NULL::bytea'",
+               f"DROP FUNCTION {function}; ALTER FUNCTION saved_result{args} RENAME TO import_result_v1")
+    sql("DROP DOMAIN digest_type")
+    assert snapshot() == before
+    return before
+
+
 def upgrade(*options):
     # Start from a real pre-receipt volume, then reuse it with the stock file.
     with tempfile.TemporaryDirectory() as tmp:
@@ -69,7 +131,12 @@ def upgrade(*options):
             print(volume, file=volumes)
         run(*tool, "recreate", volume)
         run(*tool, "migrate", volume)
-        run(*tool, "quota", volume, *options)
+        command = [*tool, "quota", volume, *options]
+        before = check_receipts(command) if not options else None
+        run(*command)
+        if before is not None:
+            assert snapshot() == before
+        return before
 
 
 if __name__ == "__main__":
@@ -89,11 +156,21 @@ if __name__ == "__main__":
     print("Fresh stack, seller lookup, deletion and restart passed")
 
     compose("down", "-v")
-    upgrade()
+    original = upgrade()
     address = start()
     request("POST", "/ads", 503, AD)
-    request("POST", "/ads/import", 201, {"ads": [AD]}, "during-pause")
-    print("Default upgrade deferred manual posting for a day and allowed imports")
+    assert request("POST", "/ads/import", 201, {"ads": []}, "legacy") == {"ids": []}
+    assert snapshot() == original
+    batch = {"ads": [AD, {"title": "Desk"}]}
+    result = request("POST", "/ads/import", 201, batch, "during-pause")
+    first, second = result["ids"]
+    assert first != second
+    assert request("GET", f"/ads/{first}", 200)["title"] == AD["title"]
+    assert request("GET", f"/ads/{second}", 200)["title"] == "Desk"
+    imported = snapshot()
+    assert request("POST", "/ads/import", 201, batch, "during-pause") == result
+    assert snapshot() == imported
+    print("Default upgrade rejected incompatible receipts, preserved replay and deferred manual posting")
 
     compose("down", "-v")
     upgrade("--start-now")

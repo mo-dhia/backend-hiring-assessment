@@ -6,8 +6,9 @@ info:
     Browse, create, import and delete classified ads.
     Send GET, HEAD and DELETE without a request body. On HTTP/1 the server
     closes the connection after replying if it leaves a body unread.
-    This includes writes rejected before the upload finishes.
-  version: "1.7.0"
+    Redirects (307), unknown paths (404) and unsupported methods (405)
+    can also return before the upload finishes.
+  version: "1.7.1"
 
 servers:
   - url: http://localhost:8080
@@ -26,19 +27,26 @@ paths:
   /ads:
     get:
       summary: List ads
-      description: Returns every match with no guaranteed order. No seller lookup is performed.
+      description: |
+        Returns every match with no guaranteed order or seller lookup.
+        GET and HEAD use the first value of each filter. Unknown parameters
+        are ignored, but since 1.7.1 a query parsing error anywhere in the
+        request, including in a tracking parameter, rejects the entire search.
       operationId: listAds
       tags: [ads]
       parameters:
         - name: title
           in: query
-          description: Case-insensitive PostgreSQL pattern within the title. % matches any string and _ matches one character.
+          description: |
+            Case-insensitive PostgreSQL pattern within the title. Use UTF-8 without
+            NUL. % matches any string and _ matches one character. Encode a percent
+            sign as %25 and a semicolon as %3B in the URL.
           schema:
             type: string
           example: bike
         - name: user_id
           in: query
-          description: Match the owner UUID regardless of case, braces or optional hyphens. Invalid UUIDs match no ads.
+          description: Omit or leave empty for all owners. UUID case, braces and optional hyphens are equivalent. A nonempty invalid UUID matches no ads.
           schema:
             type: string
           example: "00000000-0000-0000-0000-000000000001"
@@ -64,7 +72,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/ListAdsResponse"
         "400":
-          description: A price bound is outside the signed 64-bit range or is not a decimal integer.
+          description: |
+            For requests that reach the list handler, an empty 400 indicates
+            a query parsing error (bad escape, raw semicolon or too many
+            parameters), invalid UTF-8 or NUL in the selected title, or a
+            nonempty price bound outside the signed 64-bit decimal integers.
+            A proxy or HTTP server can reject an oversized request earlier,
+            for example with 431 for a very long request line.
         "500":
           description: The database search failed.
 

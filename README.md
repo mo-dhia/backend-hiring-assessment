@@ -37,7 +37,7 @@ go test -race -shuffle=on -count=1 ./...
 go vet ./...
 ```
 
-The database tests create and drop isolated schemas. Without the variable they skip, so use `go test -count=1 ./...` for a quick local check. CI requires PostgreSQL and fails on skipped tests.
+The database tests create and drop isolated schemas. Without the variable they skip, so use `go test -count=1 ./...` for a quick local check. CI requires PostgreSQL and fails on skipped tests. It also [checks for missing results](.github/ci/run-tests.sh) for ownership, quota, import recovery, prices, filtering and upload handling.
 
 ## Submission history
 

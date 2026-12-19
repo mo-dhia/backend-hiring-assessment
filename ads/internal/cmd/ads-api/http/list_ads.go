@@ -3,8 +3,11 @@ package http
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/domain"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/usecase"
@@ -36,15 +39,17 @@ func adToListAdsItem(a domain.Ad) listAdsItem {
 
 func handlerListAds(listAds usecase.ListAdsFunc) http.HandlerFunc {
 	return func(rw http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-
-		req := usecase.ListAdsRequest{
-			Title: q.Get("title"),
+		// URL.Query silently drops malformed filters and can broaden a search.
+		q, err := url.ParseQuery(r.URL.RawQuery)
+		title := q.Get("title")
+		if err != nil || !utf8.ValidString(title) || strings.ContainsRune(title, 0) {
+			rw.WriteHeader(http.StatusBadRequest)
+			return
 		}
 
-		if raw := q.Get("user_id"); raw != "" {
-			ownerID := domain.UserID(raw)
-			req.OwnerID = ownerID
+		req := usecase.ListAdsRequest{
+			Title:   title,
+			OwnerID: domain.UserID(q.Get("user_id")),
 		}
 
 		if raw := q.Get("min_price_cents"); raw != "" {

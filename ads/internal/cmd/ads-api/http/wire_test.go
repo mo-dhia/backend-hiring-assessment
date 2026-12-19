@@ -22,9 +22,17 @@ import (
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/common/middleware"
 )
 
+func incompleteRequest(t *testing.T, server, target, headers, body string, want int) {
+	t.Helper()
+	_, data := closedResponse(t, server, target, headers, body, want)
+	if want != 200 {
+		require.Empty(t, data, target)
+	}
+}
+
 // The peer neither finishes the upload nor closes its write side. Read to
 // EOF so an interim 100, stray HEAD bytes or an unclosed socket are visible.
-func incompleteRequest(t *testing.T, server, target, headers, body string, want int) http.Header {
+func closedResponse(t *testing.T, server, target, headers, body string, want int) (http.Header, []byte) {
 	t.Helper()
 	u, err := url.Parse(server)
 	require.NoError(t, err)
@@ -42,16 +50,27 @@ func incompleteRequest(t *testing.T, server, target, headers, body string, want 
 	defer resp.Body.Close()
 	require.Equal(t, want, resp.StatusCode, target)
 	require.True(t, resp.Close, target)
-	if method == "HEAD" || want != 200 {
+	data, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	if method == "HEAD" || len(data) == 0 {
 		_, rest, ok := bytes.Cut(wire, []byte("\r\n\r\n"))
 		require.True(t, ok)
 		require.Empty(t, rest, target)
 	}
-	return resp.Header
+	return resp.Header, data
 }
 
 func TestEarlyWriteRejection(t *testing.T) {
+	var writes atomic.Int32
 	router := NewRouter(Usecases{
+		CreateAd: func(context.Context, usecase.CreateAdRequest) (domain.AdID, error) {
+			writes.Add(1)
+			return 42, nil
+		},
+		ImportAds: func(context.Context, usecase.ImportAdsRequest) ([]domain.AdID, error) {
+			writes.Add(1)
+			return []domain.AdID{42}, nil
+		},
 		GetAd:    func(context.Context, domain.AdID, bool) (usecase.AdDetail, error) { return usecase.AdDetail{}, nil },
 		ListAds:  func(context.Context, usecase.ListAdsRequest) ([]domain.Ad, error) { return nil, nil },
 		DeleteAd: func(context.Context, domain.AdID, domain.UserID) error { return nil },
@@ -65,11 +84,12 @@ func TestEarlyWriteRejection(t *testing.T) {
 	}
 	// With space available, reject the key before inspecting the body size.
 	incompleteRequest(t, s.URL, "POST /ads/import", "Content-Length: 1048577\r\nExpect: 100-continue\r\nAuthorization: "+testOwner+"\r\nIdempotency-Key: a/b", "", 400)
-	for _, tc := range []struct{ header, part string }{
+	unfinished := []struct{ header, part string }{
 		{"Content-Length: 42", "{"},
 		{"Transfer-Encoding: chunked", "2a\r\n{"},
 		{"Content-Length: 42\r\nExpect: 100-continue", ""},
-	} {
+	}
+	for _, tc := range unfinished {
 		incompleteRequest(t, s.URL, "POST /ads/import", tc.header+"\r\nAuthorization: "+testOwner+"\r\nIdempotency-Key: a/b", tc.part, 400)
 		for _, target := range []string{"POST /ads", "POST /ads/import", "DELETE /ads/1"} {
 			for _, auth := range []string{"", "\r\nAuthorization:  \t"} {
@@ -77,6 +97,41 @@ func TestEarlyWriteRejection(t *testing.T) {
 			}
 		}
 	}
+	t.Run("routing", func(t *testing.T) {
+		for _, tc := range []struct {
+			target                string
+			status                int
+			location, allow, text string
+		}{
+			{"POST //ads?ref=one", 307, "/ads?ref=one", "", ""},
+			{"POST /ads/./import", 307, "/ads/import", "", ""},
+			{"POST /other", 404, "", "", "404 page not found\n"},
+			{"POST /health", 405, "", "GET, HEAD", "Method Not Allowed\n"},
+			{"PUT /ads", 405, "", "GET, HEAD, POST", "Method Not Allowed\n"},
+		} {
+			for _, part := range unfinished {
+				headers := part.header + "\r\nAuthorization: " + testOwner
+				h, data := closedResponse(t, s.URL, tc.target, headers, part.part, tc.status)
+				require.Equal(t, tc.location, h.Get("Location"), tc.target)
+				require.Equal(t, tc.allow, h.Get("Allow"), tc.target)
+				require.Equal(t, tc.text, string(data), tc.target)
+				if tc.text != "" {
+					require.Equal(t, "text/plain; charset=utf-8", h.Get("Content-Type"))
+				}
+			}
+		}
+		r := httptest.NewRequest("POST", "/other", strings.NewReader("x"))
+		r.ProtoMajor = 2
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		require.Equal(t, 404, w.Code)
+		require.Empty(t, w.Header().Values("Connection"))
+		require.Zero(t, writes.Load())
+	})
+	t.Run("uploads", func(t *testing.T) {
+		successfulUploads(t, s.Listener.Addr().String(), 0)
+		require.Equal(t, int32(3), writes.Load())
+	})
 	for _, target := range []string{"GET /ads", "HEAD /ads", "GET /ads/1", "HEAD /ads/1", "GET /health", "HEAD /health", "DELETE /ads/1"} {
 		code := 200
 		if strings.HasPrefix(target, "DELETE") {
@@ -192,25 +247,34 @@ func TestImportUploadDeadline(t *testing.T) {
 	require.Zero(t, calls.Load())
 	// A completed upload must clear the earlier socket deadline. Keep the
 	// connection idle past that deadline, then use it again.
-	c, err := net.DialTimeout("tcp", s.Listener.Addr().String(), time.Second)
+	successfulUploads(t, s.Listener.Addr().String(), 200*time.Millisecond)
+	require.Equal(t, int32(3), calls.Load())
+}
+
+func successfulUploads(t *testing.T, addr string, idle time.Duration) {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", addr, time.Second)
 	require.NoError(t, err)
 	defer c.Close()
 	require.NoError(t, c.SetDeadline(time.Now().Add(3*time.Second)))
 	rd := bufio.NewReader(c)
-	for _, path := range []string{"/ads", "/ads/import", "/ads"} {
-		b := zeroAd
-		if path == "/ads/import" {
-			b = `{"ads":[{}]}`
+	for i, path := range []string{"/ads", "/ads/import", "/ads/%69mport"} {
+		if i > 0 {
+			time.Sleep(idle)
 		}
-		_, err = fmt.Fprintf(c, "POST %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: %s\r\nContent-Length: %d\r\n\r\n%s", path, testOwner, len(b), b)
+		body, want := zeroAd, `{"id":42}`
+		if path != "/ads" {
+			body, want = `{"ads":[{"title":"bike"}]}`, `{"ids":[42]}`
+		}
+		_, err = fmt.Fprintf(c, "POST %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: %s\r\nContent-Length: %d\r\n\r\n%s", path, testOwner, len(body), body)
 		require.NoError(t, err)
 		resp, err := http.ReadResponse(rd, nil)
 		require.NoError(t, err)
-		require.Equal(t, 201, resp.StatusCode)
-		_, err = io.Copy(io.Discard, resp.Body)
+		require.Equal(t, 201, resp.StatusCode, path)
+		require.False(t, resp.Close, path)
+		data, err := io.ReadAll(resp.Body)
 		require.NoError(t, err)
 		require.NoError(t, resp.Body.Close())
-		time.Sleep(200 * time.Millisecond)
+		require.JSONEq(t, want, string(data), path)
 	}
-	require.Equal(t, int32(3), calls.Load())
 }

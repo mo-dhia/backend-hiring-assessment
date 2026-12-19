@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -86,32 +88,44 @@ func TestHandlerListAds(t *testing.T) {
 		assert.Equal(t, int64(50000), received.MaxPriceCents)
 	})
 
-	t.Run("returns 400 when min_price_cents is not a number", func(t *testing.T) {
-		srv := newListAdsServer(func(_ context.Context, _ usecase.ListAdsRequest) ([]domain.Ad, error) {
-			t.Fatal("usecase should not be called")
-			return nil, nil
-		})
-		defer srv.Close()
-
-		resp, err := http.Get(srv.URL + "/ads?min_price_cents=not-a-number")
-		require.NoError(t, err)
-		defer resp.Body.Close()
-
-		assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
-	})
-
-	t.Run("returns 400 when max_price_cents is not a number", func(t *testing.T) {
-		srv := newListAdsServer(func(_ context.Context, _ usecase.ListAdsRequest) ([]domain.Ad, error) {
-			t.Fatal("usecase should not be called")
-			return nil, nil
-		})
-		defer srv.Close()
-
-		resp, err := http.Get(srv.URL + "/ads?max_price_cents=abc")
-		require.NoError(t, err)
-		defer resp.Body.Close()
-
-		assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	t.Run("invalid_query", func(t *testing.T) {
+		// Exercise the stock Go parser even if the developer has changed its limit.
+		t.Setenv("GODEBUG", os.Getenv("GODEBUG")+",urlmaxqueryparams=")
+		atLimit := "min_price_cents=1" + strings.Repeat("&ref=x", 9999)
+		for _, method := range []string{"GET", "HEAD"} {
+			var calls []usecase.ListAdsRequest
+			handler := handlerListAds(func(_ context.Context, req usecase.ListAdsRequest) ([]domain.Ad, error) {
+				calls = append(calls, req)
+				return nil, nil
+			})
+			check := func(query string, want *usecase.ListAdsRequest) {
+				t.Helper()
+				calls = nil
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, httptest.NewRequest(method, "/ads?"+query, nil))
+				if want == nil {
+					assert.Equal(t, 400, w.Code, method)
+					assert.Empty(t, w.Body.Bytes(), method)
+					assert.Empty(t, calls, method)
+					return
+				}
+				assert.Equal(t, 200, w.Code, method)
+				assert.Equal(t, []usecase.ListAdsRequest{*want}, calls, method)
+			}
+			check("min_price_cents=not-a-number", nil)
+			check("max_price_cents=abc", nil)
+			check("max_price_cents=%ZZ", nil)
+			check("min_price_cents=1;max_price_cents=1", nil)
+			check("min_price_cents=1&max_price_cents=%ZZ", nil)
+			check("title=bike&tracking=%", nil)
+			check("title=x%00", nil)
+			check("title=v%E9lo", nil)
+			check("title=%FF&title=v%C3%A9lo", nil)
+			check("title=v%C3%A9lo&title=%FF", &usecase.ListAdsRequest{Title: "vélo"})
+			check("title=a%3Bb%5C_&ref=ok", &usecase.ListAdsRequest{Title: `a;b\_`})
+			check(atLimit, &usecase.ListAdsRequest{MinPriceCents: 1})
+			check(atLimit+"&ref=x", nil)
+		}
 	})
 
 	t.Run("returns 500 when the usecase errors", func(t *testing.T) {
