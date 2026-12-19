@@ -35,6 +35,9 @@ required=(
   TestIntrospect
   TestIntrospectHTTPS
   TestIntrospectCapacity
+  TestDeleteAdByIDPostgres
+  TestDeleteRequestBody
+  TestEarlyWriteRejection
 )
 
 check_results() {

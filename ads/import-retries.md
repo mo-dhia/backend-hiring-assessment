@@ -4,6 +4,8 @@ Suppose a seller imports a bike and a desk. The original handler could save the 
 
 ## What ships
 
+Forward imports and retries over HTTP/1.1 or later. An HTTP/1.0 proxy hop causes a `400` before the API checks the key.
+
 [POST /ads/import](README.md#import-ads) commits a batch of up to 500 items in one transaction. With an `Idempotency-Key` the same transaction records the owner, key hash, digest of the ordered values and resulting IDs. A unique owner and key pair serializes competing attempts. A waiting caller can time out safely before creating another batch.
 
 The digest uses decoded fields, so JSON whitespace and field order do not matter. Ad order and exact cents do. Matching retries return the original `201` and IDs, even after deletion. A different batch returns `409`. A damaged receipt returns `500` for investigation. Replaying a legacy receipt takes precedence over today's blank-ad rule.

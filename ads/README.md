@@ -28,6 +28,10 @@ GET and HEAD use the first value of each filter and ignore unfamiliar names. Sin
 
 An oversized request can hit a proxy or HTTP server limit before it reaches the list handler. For example, the bundled server can return `431` for a very long request line.
 
+## Write requests
+
+Use HTTP/1.1 or later throughout the request path. The bundled listener serves HTTP/1.1. The application closes HTTP/1.0 reads after one response and rejects HTTP/1.0 POST and DELETE with an empty `400` before routing, even on unknown paths. A proxy or the HTTP parser can reject malformed framing earlier with its own error body.
+
 ## Publish an ad
 
 Supply the owner's UUID in `Authorization` on every write. This sample trusts the caller. Both POST routes expect one JSON document up to 1 MiB including whitespace. Upload and storage share ten seconds. Use each field once. Prices are whole euro cents, so `1900` means €19.00.
@@ -57,7 +61,7 @@ Missing or null import fields default to empty strings and zero. A new batch con
 
 ## Delete an ad
 
-Set `id` to the ID returned by your manual post. Send no request body.
+Set `id` to the ID returned by your manual post. Send no body or transfer coding. Omit `Content-Length` or send a single `0`. An incomplete upload gives `400` if a response is still possible. Two requests per process may check for end of stream and delete at once. Both steps share two seconds, subject to any earlier caller deadline.
 
 ```sh
 curl -si -X DELETE "$api/ads/$id" -H "Authorization: $owner"

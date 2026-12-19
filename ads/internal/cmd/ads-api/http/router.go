@@ -35,7 +35,15 @@ func NewRouter(usecases Usecases) http.Handler {
 	})
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.ProtoMajor == 1 && (r.ContentLength != 0 || len(r.TransferEncoding) != 0) && !readsUpload(mux, r) {
+		if !r.ProtoAtLeast(1, 1) {
+			// HTTP/1.0 can lose transfer coding information before routing.
+			w.Header().Set("Connection", "close")
+			middleware.CloseUnreadBody(w, r)
+			if r.Method == http.MethodPost || r.Method == http.MethodDelete {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		} else if r.ProtoMajor == 1 && (r.ContentLength != 0 || len(r.TransferEncoding) != 0) && !readsUpload(mux, r) {
 			middleware.CloseUnreadBody(w, r)
 		}
 		mux.ServeHTTP(w, r)
