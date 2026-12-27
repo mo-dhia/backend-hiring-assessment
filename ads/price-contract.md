@@ -25,10 +25,12 @@ First agree on currency, negative and free listings, range and precision with Pr
 
 Require exactly one price per v2 item, with two fractional digits, an optional minus sign and no exponent, leading zeroes or negative zero. Accept `-92233720368547758.08` through `92233720368547758.07`. Parse digits into checked cents. Reject missing, mixed, duplicated or overprecise values with `400` before writing. If a numeric field is mandatory, first prove exact round trips for an agreed narrower range on every supported client and resolve any stored outliers.
 
-Today a zero bound disables that side of the filter. In v2 only omission would disable it, so clients could select free listings with both bounds set to `0.00`. Reject empty, repeated or unknown filters. Current routes ignore unfamiliar filter names.
+Today a zero bound disables that side of the filter. In v2 only omission would disable it, so clients could select free listings with both bounds set to `0.00`. Reject empty, repeated or unknown filters. Current routes ignore well-formed unfamiliar filters.
 
 ## Verification and rollout
 
 1. Keep the [current contract tests](internal/cmd/ads-api/price_integration_test.go) and [bigint filter cases](internal/cmd/ads-api/price_integration_test.go). Test both versions with zero, one cent, negatives, signed endpoints, overflow and adjacent values above 2^53. Check generated clients, list latency and query plans.
 2. Use the same ordered cent values for [import receipts](import-retries.md). Test cross-version replay, a one-cent conflict and unchanged ID responses. Complete pending retries on their original route.
-3. Deploy both versions before enabling a client cohort. Compare displayed, stored and filtered prices. Stop on mismatches or increased errors and return clients to v1 while keeping v2 available for pending work. Retire v1 only after checking traffic and agreeing on support for older apps.
+3. Deploy both versions before enabling a client cohort. Compare displayed, stored and filtered prices. Stop on mismatches or increased errors. Retire v1 only after checking traffic and agreeing on support for older apps.
+
+**Rehearse rollback** with listings at -1, 0 and 1 cent. Two zero bounds return all three in v1 and only the free listing in v2. Fall back to v1 only when the amount, filters and retry behavior are identical. Keep searches with explicit zero bounds on v2 or show an error with the filters intact. Keep v2 available for pending retries.
