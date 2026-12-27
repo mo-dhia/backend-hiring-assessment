@@ -20,19 +20,21 @@ import (
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/domain"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/ads/internal/cmd/ads-api/usecase"
 	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/common/middleware"
+	"github.mpi-internal.com/leboncoin/backend-hiring-assessment/common/model"
 )
-
-func incompleteRequest(t *testing.T, server, target, headers, body string, want int) {
-	t.Helper()
-	_, data := closedResponse(t, server, target, headers, body, want)
-	if want != 200 {
-		require.Empty(t, data, target)
-	}
-}
 
 // The peer neither finishes the upload nor closes its write side. Read to
 // EOF so an interim 100, stray HEAD bytes or an unclosed socket are visible.
-func closedResponse(t *testing.T, server, target, headers, body string, want int) (http.Header, []byte) {
+func incompleteRequest(t *testing.T, server, target, headers, body string, want int) http.Header {
+	t.Helper()
+	h, b := closedResponse(t, server, "HTTP/1.1", target, headers, body, want)
+	if want != 200 {
+		require.Empty(t, b, target)
+	}
+	return h
+}
+
+func closedResponse(t *testing.T, server, version, target, headers, body string, want int) (http.Header, []byte) {
 	t.Helper()
 	u, err := url.Parse(server)
 	require.NoError(t, err)
@@ -40,7 +42,7 @@ func closedResponse(t *testing.T, server, target, headers, body string, want int
 	require.NoError(t, err)
 	defer c.Close()
 	require.NoError(t, c.SetDeadline(time.Now().Add(time.Second)))
-	_, err = fmt.Fprintf(c, "%s HTTP/1.1\r\nHost: %s\r\n%s\r\n\r\n%s", target, u.Host, headers, body)
+	_, err = fmt.Fprintf(c, "%s %s\r\nHost: %s\r\n%s\r\n\r\n%s", target, version, u.Host, headers, body)
 	require.NoError(t, err)
 	wire, err := io.ReadAll(c)
 	require.NoError(t, err, "waiting for response and closure: %s %q", target, wire)
@@ -50,6 +52,9 @@ func closedResponse(t *testing.T, server, target, headers, body string, want int
 	defer resp.Body.Close()
 	require.Equal(t, want, resp.StatusCode, target)
 	require.True(t, resp.Close, target)
+	if version == "HTTP/1.0" {
+		require.Contains(t, string(wire), "\r\nConnection: close\r\n", target)
+	}
 	data, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	if method == "HEAD" || len(data) == 0 {
@@ -61,43 +66,98 @@ func closedResponse(t *testing.T, server, target, headers, body string, want int
 }
 
 func TestEarlyWriteRejection(t *testing.T) {
-	var writes atomic.Int32
-	router := NewRouter(Usecases{
-		CreateAd: func(context.Context, usecase.CreateAdRequest) (domain.AdID, error) {
-			writes.Add(1)
-			return 42, nil
-		},
+	var writes, verifications atomic.Int32
+	verify := func(ctx context.Context, token string) (model.UserID, string, error) {
+		verifications.Add(1)
+		return verifyFixture(ctx, token)
+	}
+	router := NewRouter(verify, Usecases{
+		GetAd:    func(context.Context, domain.AdID, bool) (usecase.AdDetail, error) { return usecase.AdDetail{}, nil },
+		ListAds:  func(context.Context, usecase.ListAdsRequest) ([]domain.Ad, error) { return nil, nil },
+		DeleteAd: func(context.Context, domain.AdID, domain.UserID) error { writes.Add(1); return nil },
+		CreateAd: func(context.Context, usecase.CreateAdRequest) (domain.AdID, error) { writes.Add(1); return 42, nil },
 		ImportAds: func(context.Context, usecase.ImportAdsRequest) ([]domain.AdID, error) {
 			writes.Add(1)
 			return []domain.AdID{42}, nil
 		},
-		GetAd:    func(context.Context, domain.AdID, bool) (usecase.AdDetail, error) { return usecase.AdDetail{}, nil },
-		ListAds:  func(context.Context, usecase.ListAdsRequest) ([]domain.Ad, error) { return nil, nil },
-		DeleteAd: func(context.Context, domain.AdID, domain.UserID) error { return nil },
 	})
 	s := httptest.NewServer(router)
 	defer s.Close()
 	for _, target := range []string{"POST /ads", "POST /ads/import"} {
 		for _, expect := range []string{"", "\r\nExpect: 100-continue"} {
-			incompleteRequest(t, s.URL, target, "Content-Length: 1048577\r\nAuthorization: "+testOwner+expect, "", 413)
+			incompleteRequest(t, s.URL, target, "Content-Length: 1048577\r\nAuthorization: "+fixtureBearer+expect, "", 413)
 		}
 	}
 	// With space available, reject the key before inspecting the body size.
-	incompleteRequest(t, s.URL, "POST /ads/import", "Content-Length: 1048577\r\nExpect: 100-continue\r\nAuthorization: "+testOwner+"\r\nIdempotency-Key: a/b", "", 400)
-	unfinished := []struct{ header, part string }{
-		{"Content-Length: 42", "{"},
-		{"Transfer-Encoding: chunked", "2a\r\n{"},
-		{"Content-Length: 42\r\nExpect: 100-continue", ""},
-	}
-	for _, tc := range unfinished {
-		incompleteRequest(t, s.URL, "POST /ads/import", tc.header+"\r\nAuthorization: "+testOwner+"\r\nIdempotency-Key: a/b", tc.part, 400)
+	incompleteRequest(t, s.URL, "POST /ads/import", "Content-Length: 1048577\r\nExpect: 100-continue\r\nAuthorization: "+fixtureBearer+"\r\nIdempotency-Key: a/b", "", 400)
+	for _, tc := range unfinishedUploads {
+		incompleteRequest(t, s.URL, "POST /ads/import", tc.header+"\r\nAuthorization: "+fixtureBearer+"\r\nIdempotency-Key: a/b", tc.part, 400)
 		for _, target := range []string{"POST /ads", "POST /ads/import", "DELETE /ads/1"} {
 			for _, auth := range []string{"", "\r\nAuthorization:  \t"} {
 				incompleteRequest(t, s.URL, target, tc.header+auth, tc.part, 401)
 			}
 		}
 	}
+	for _, target := range []string{"GET /ads", "HEAD /ads", "GET /ads/1", "HEAD /ads/1", "GET /health", "HEAD /health", "DELETE /ads/1"} {
+		code := 200
+		if strings.HasPrefix(target, "DELETE") {
+			code = 400
+		}
+		for _, tc := range []struct{ header, part string }{
+			{"Content-Length: 42", "{"},
+			{"Content-Length: 42\r\nExpect: 100-continue", ""},
+			{"Transfer-Encoding: chunked", "2a\r\n{"},
+			{"Transfer-Encoding: chunked", "0\r\n\r\n"},
+		} {
+			incompleteRequest(t, s.URL, target, tc.header+"\r\nAuthorization: Bearer sample", tc.part, code)
+		}
+	}
+	require.Zero(t, writes.Load())
+	t.Run("http10_posts", func(t *testing.T) {
+		before := verifications.Load()
+		for _, tc := range []struct{ path, body string }{{"/ads", zeroAd}, {"/ads/import", `{"ads":[{}]}`}} {
+			target := "POST " + tc.path
+			for _, h := range []string{"", "\r\nTransfer-Encoding: chunked"} {
+				headers := fmt.Sprintf("Authorization: %s\r\nContent-Length: %d%s", fixtureBearer, len(tc.body), h)
+				legacyRejection(t, s.URL, target, headers, tc.body)
+			}
+			legacyRejection(t, s.URL, target, "Content-Length: 42\r\nAuthorization: "+fixtureBearer, "{")
+			legacyRejection(t, s.URL, target, "Content-Length: 0", "")
+		}
+		// The protocol refusal must take precedence over 307, 404 and 405.
+		for _, target := range []string{"POST //ads", "POST /other", "POST /health"} {
+			legacyRejection(t, s.URL, target, "Content-Length: 42\r\nAuthorization: "+fixtureBearer, "{")
+		}
+		require.Zero(t, writes.Load())
+		require.Equal(t, before, verifications.Load())
+	})
+	t.Run("http10_reads", func(t *testing.T) {
+		before := verifications.Load()
+		for _, target := range []string{"GET /ads", "HEAD /ads", "GET /ads/1", "HEAD /ads/1", "GET /health", "HEAD /health"} {
+			for _, extra := range []string{"", "\r\nTransfer-Encoding: chunked", "\r\nContent-Length: 42"} {
+				part := ""
+				if strings.Contains(extra, "Content-Length") {
+					part = "{"
+				}
+				h, b := closedResponse(t, s.URL, "HTTP/1.0", target, "Connection: keep-alive\r\nAuthorization: "+fixtureBearer+extra, part, 200)
+				switch target {
+				case "GET /ads":
+					require.JSONEq(t, `{"ads":[]}`, string(b))
+				case "GET /ads/1":
+					require.Equal(t, "application/json", h.Get("Content-Type"))
+					require.Contains(t, string(b), `"username":null`)
+				default:
+					require.Empty(t, b)
+				}
+			}
+		}
+		h, b := closedResponse(t, s.URL, "HTTP/1.0", "PUT /ads", "Connection: keep-alive\r\nAuthorization: "+fixtureBearer, "", 405)
+		require.Equal(t, "GET, HEAD, POST", h.Get("Allow"))
+		require.Equal(t, "Method Not Allowed\n", string(b))
+		require.Equal(t, before, verifications.Load())
+	})
 	t.Run("routing", func(t *testing.T) {
+		before := verifications.Load()
 		for _, tc := range []struct {
 			target                string
 			status                int
@@ -109,9 +169,9 @@ func TestEarlyWriteRejection(t *testing.T) {
 			{"POST /health", 405, "", "GET, HEAD", "Method Not Allowed\n"},
 			{"PUT /ads", 405, "", "GET, HEAD, POST", "Method Not Allowed\n"},
 		} {
-			for _, part := range unfinished {
-				headers := part.header + "\r\nAuthorization: " + testOwner
-				h, data := closedResponse(t, s.URL, tc.target, headers, part.part, tc.status)
+			for _, part := range unfinishedUploads {
+				headers := part.header + "\r\nAuthorization: " + fixtureBearer
+				h, data := closedResponse(t, s.URL, "HTTP/1.1", tc.target, headers, part.part, tc.status)
 				require.Equal(t, tc.location, h.Get("Location"), tc.target)
 				require.Equal(t, tc.allow, h.Get("Allow"), tc.target)
 				require.Equal(t, tc.text, string(data), tc.target)
@@ -127,35 +187,39 @@ func TestEarlyWriteRejection(t *testing.T) {
 		require.Equal(t, 404, w.Code)
 		require.Empty(t, w.Header().Values("Connection"))
 		require.Zero(t, writes.Load())
+		require.Equal(t, before, verifications.Load())
 	})
 	t.Run("uploads", func(t *testing.T) {
+		before := verifications.Load()
 		successfulUploads(t, s.Listener.Addr().String(), 0)
+		require.Equal(t, before+3, verifications.Load())
 		require.Equal(t, int32(3), writes.Load())
 	})
-	for _, target := range []string{"GET /ads", "HEAD /ads", "GET /ads/1", "HEAD /ads/1", "GET /health", "HEAD /health", "DELETE /ads/1"} {
-		code := 200
-		if strings.HasPrefix(target, "DELETE") {
-			code = 204
-		}
-		for _, tc := range []struct{ header, part string }{
-			{"Content-Length: 42", "{"}, {"Transfer-Encoding: chunked", "2a\r\n{"}, {"Transfer-Encoding: chunked", "0\r\n\r\n"},
-		} {
-			incompleteRequest(t, s.URL, target, tc.header+"\r\nAuthorization: sample", tc.part, code)
-		}
-	}
-	t.Run("ordinary requests share one connection", func(t *testing.T) {
+	t.Run("lengths", func(t *testing.T) {
+		before := writes.Load()
+		h, b := closedResponse(t, s.URL, "HTTP/1.1", "DELETE /ads/1", "Content-Length: 0\r\nContent-Length: 1\r\nAuthorization: "+fixtureBearer, "", 400)
+		require.Contains(t, string(b), "Bad Request")
+		require.Empty(t, h.Values("WWW-Authenticate"))
+		require.Equal(t, before, writes.Load())
 		c, err := net.DialTimeout("tcp", s.Listener.Addr().String(), time.Second)
 		require.NoError(t, err)
 		defer c.Close()
 		require.NoError(t, c.SetDeadline(time.Now().Add(2*time.Second)))
 		rd := bufio.NewReader(c)
 		for _, tc := range []struct {
-			target, auth string
-			code         int
+			target, headers string
+			code            int
 		}{
-			{"POST /ads", "", 401}, {"POST /ads/import", "", 401}, {"GET /ads", "", 200}, {"HEAD /ads/1", "", 200}, {"DELETE /ads/1", "\r\nAuthorization: sample", 204}, {"GET /health", "", 200},
+			{"POST /ads", "\r\nContent-Length: 0", 401},
+			{"POST /ads/import", "\r\nContent-Length: 0", 401},
+			{"GET /ads", "\r\nContent-Length: 0", 200},
+			{"HEAD /ads/1", "\r\nContent-Length: 0", 200},
+			{"DELETE /ads/1", "\r\nAuthorization: Bearer sample", 204},
+			{"DELETE /ads/1", "\r\nAuthorization: Bearer sample\r\nContent-Length: 0", 204},
+			{"DELETE /ads/1", "\r\nAuthorization: Bearer sample\r\nContent-Length: 0\r\nContent-Length: 0", 204},
+			{"GET /health", "\r\nContent-Length: 0", 200},
 		} {
-			_, err = fmt.Fprintf(c, "%s HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0%s\r\n\r\n", tc.target, tc.auth)
+			_, err = fmt.Fprintf(c, "%s HTTP/1.1\r\nHost: localhost%s\r\n\r\n", tc.target, tc.headers)
 			require.NoError(t, err)
 			m, _, _ := strings.Cut(tc.target, " ")
 			resp, err := http.ReadResponse(rd, &http.Request{Method: m})
@@ -166,6 +230,7 @@ func TestEarlyWriteRejection(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, resp.Body.Close())
 		}
+		require.Equal(t, before+3, writes.Load())
 	})
 	for _, method := range []string{"POST", "GET", "DELETE"} {
 		r := httptest.NewRequest(method, "/ads/1", strings.NewReader("x"))
@@ -176,6 +241,21 @@ func TestEarlyWriteRejection(t *testing.T) {
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, r)
 		require.Empty(t, w.Header().Values("Connection"))
+	}
+}
+
+var unfinishedUploads = []struct{ header, part string }{
+	{"Content-Length: 42", "{"},
+	{"Transfer-Encoding: chunked", "2a\r\n{"},
+	{"Content-Length: 42\r\nExpect: 100-continue", ""},
+}
+
+func legacyRejection(t *testing.T, server, target, headers, body string) {
+	t.Helper()
+	h, b := closedResponse(t, server, "HTTP/1.0", target, "Connection: keep-alive\r\n"+headers, body, 400)
+	require.Empty(t, b)
+	for _, key := range []string{"Location", "WWW-Authenticate", "Retry-After", "Cache-Control"} {
+		require.Empty(t, h.Values(key))
 	}
 }
 
@@ -200,7 +280,7 @@ func TestImportUploadDeadline(t *testing.T) {
 			calls++
 			return nil, nil
 		})
-		handler := middleware.RequireAuth(http.HandlerFunc(h.serve))
+		handler := middleware.RequireAuth(verifyFixture, realm, "ads:import")(http.HandlerFunc(h.serve))
 		for _, tc := range []struct {
 			body   string
 			status int
@@ -210,7 +290,7 @@ func TestImportUploadDeadline(t *testing.T) {
 			{`{"ads":[`, 400, ""},
 		} {
 			r := httptest.NewRequest("POST", "/ads/import", strings.NewReader(tc.body))
-			r.Header.Set("Authorization", testOwner)
+			r.Header.Set("Authorization", fixtureBearer)
 			r.Body = delayedEOF{r.Body}
 			w := httptest.NewRecorder()
 			handler.ServeHTTP(w, r)
@@ -224,7 +304,7 @@ func TestImportUploadDeadline(t *testing.T) {
 		}
 	})
 	var calls atomic.Int32
-	h := NewRouter(Usecases{ImportAds: func(context.Context, usecase.ImportAdsRequest) ([]domain.AdID, error) {
+	h := NewRouter(verifyFixture, Usecases{ImportAds: func(context.Context, usecase.ImportAdsRequest) ([]domain.AdID, error) {
 		calls.Add(1)
 		return []domain.AdID{42}, nil
 	}, CreateAd: func(ctx context.Context, req usecase.CreateAdRequest) (domain.AdID, error) {
@@ -238,11 +318,11 @@ func TestImportUploadDeadline(t *testing.T) {
 	}))
 	defer s.Close()
 	for _, path := range []string{"/ads", "/ads/import"} {
-		for _, owner := range []string{testOwner, "invalid"} {
+		for _, owner := range []string{fixtureBearer, "Bearer broken"} {
 			incompleteRequest(t, s.URL, "POST "+path, "Content-Length: 42\r\nAuthorization: "+owner, "!", 408)
 		}
-		incompleteRequest(t, s.URL, "POST "+path, "Authorization: "+testOwner+"\r\nTransfer-Encoding: chunked", "3\r\n{", 408)
-		incompleteRequest(t, s.URL, "POST "+path, "Authorization: "+testOwner+"\r\nTransfer-Encoding: chunked", "100002\r\n"+strings.Repeat("x", 1<<20+1), 413)
+		incompleteRequest(t, s.URL, "POST "+path, "Authorization: "+fixtureBearer+"\r\nTransfer-Encoding: chunked", "3\r\n{", 408)
+		incompleteRequest(t, s.URL, "POST "+path, "Authorization: "+fixtureBearer+"\r\nTransfer-Encoding: chunked", "100002\r\n"+strings.Repeat("x", 1<<20+1), 413)
 	}
 	require.Zero(t, calls.Load())
 	// A completed upload must clear the earlier socket deadline. Keep the
@@ -266,7 +346,7 @@ func successfulUploads(t *testing.T, addr string, idle time.Duration) {
 		if path != "/ads" {
 			body, want = `{"ads":[{"title":"bike"}]}`, `{"ids":[42]}`
 		}
-		_, err = fmt.Fprintf(c, "POST %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: %s\r\nContent-Length: %d\r\n\r\n%s", path, testOwner, len(body), body)
+		_, err = fmt.Fprintf(c, "POST %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: %s\r\nContent-Length: %d\r\n\r\n%s", path, fixtureBearer, len(body), body)
 		require.NoError(t, err)
 		resp, err := http.ReadResponse(rd, nil)
 		require.NoError(t, err)

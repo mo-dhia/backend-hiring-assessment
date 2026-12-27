@@ -74,7 +74,7 @@ func testManualContention(t *testing.T) {
 	cfg.RuntimeParams["default_transaction_isolation"] = "repeatable read"
 	var routers []http.Handler
 	for range 3 {
-		routers = append(routers, Config{}.router(f.pool(cfg.Copy())))
+		routers = append(routers, Config{}.router(fixtureIdentity, f.pool(cfg.Copy())))
 	}
 
 	// A shorter lock timeout still takes precedence over the local cap.
@@ -82,7 +82,7 @@ func testManualContention(t *testing.T) {
 	limit := &manualTrace{}
 	short.Tracer = limit
 	short.RuntimeParams["lock_timeout"] = "75ms"
-	h := Config{}.router(f.pool(short))
+	h := Config{}.router(fixtureIdentity, f.pool(short))
 	before := f.state()
 	tx := f.hold(ownerLock, f.owner)
 	require.EqualValues(t, 1, manualResult(t, postManual(f.ctx, h, f.owner), 503))
@@ -146,7 +146,7 @@ func testDelayedCommit(t *testing.T) {
 	defer func() { assert.Zero(t, trace.lockErrors.Load(), "delayed commit hit server lock cap") }()
 	cfg := f.db.Config().Copy()
 	cfg.Tracer = trace
-	a, b := Config{}.router(f.pool(cfg)), Config{}.router(f.pool(cfg.Copy()))
+	a, b := Config{}.router(fixtureIdentity, f.pool(cfg)), Config{}.router(fixtureIdentity, f.pool(cfg.Copy()))
 	f.exec(`CREATE FUNCTION delay_commit() RETURNS trigger LANGUAGE plpgsql AS $$
 	BEGIN PERFORM pg_advisory_xact_lock(hashtext(TG_TABLE_SCHEMA), TG_RELID::int); RETURN NEW; END $$;
 	CREATE CONSTRAINT TRIGGER delay_commit AFTER INSERT ON manual_publications
@@ -192,7 +192,7 @@ func testDelayedCommit(t *testing.T) {
 		LANGUAGE sql STABLE AS $$ SELECT timestamptz '%s' $$`, decision.UTC().Format(time.RFC3339Nano)))
 	fixed := cfg.Copy()
 	fixed.RuntimeParams["search_path"] += ", pg_catalog"
-	h := Config{}.router(f.pool(fixed))
+	h := Config{}.router(fixtureIdentity, f.pool(fixed))
 	cutoff := decision.Add(-24 * time.Hour)
 	f.exec("UPDATE manual_publications SET published_at=$1 WHERE ad_id=$2", cutoff.Add(time.Microsecond), id)
 	prior, seq := f.state(), f.sequence()

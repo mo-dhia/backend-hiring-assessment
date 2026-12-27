@@ -55,7 +55,7 @@ func TestShutdownDuringUsernameWarning(t *testing.T) {
 	ad := domain.Ad{ID: 1, UserID: "seller"}
 	store.On("GetAdByID", mock.Anything, ad.ID).Return(ad, nil).Once()
 	// An invalid URL makes the supplied client fail without a network call.
-	router := (Config{IdentityURL: "://invalid"}).router(store)
+	router := (Config{IdentityURL: "://invalid"}).router(nil, store)
 	done := make(chan error, 1)
 	go func() { done <- httpserver.Run(t.Context(), "127.0.0.1:0", router) }()
 

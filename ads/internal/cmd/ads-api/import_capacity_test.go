@@ -89,7 +89,7 @@ func excess(t *testing.T, s *httptest.Server) {
 		require.NoError(t, err)
 		defer c.Close()
 		require.NoError(t, c.SetDeadline(time.Now().Add(time.Second)))
-		_, err = fmt.Fprintf(c, "POST /ads/import HTTP/1.1\r\nHost: localhost\r\nAuthorization: %s\r\n%s", tc.owner, tc.body)
+		_, err = fmt.Fprintf(c, "POST /ads/import HTTP/1.1\r\nHost: localhost\r\nAuthorization: %s\r\n%s", fixtureHeader(tc.owner), tc.body)
 		require.NoError(t, err)
 		wire, err := io.ReadAll(c)
 		require.NoError(t, err, "excess upload stalled")
@@ -115,7 +115,7 @@ func TestImportReadIsolationPostgres(t *testing.T) {
 		fmt.Fprintf(w, `{"user_id":%q,"nickname":"Pat"}`, batchOwner)
 	}))
 	defer users.Close()
-	h := Config{IdentityURL: users.URL}.router(f.pool(f.db.Config().Copy()))
+	h := Config{IdentityURL: users.URL}.router(fixtureIdentity, f.pool(f.db.Config().Copy()))
 	s := httptest.NewServer(h)
 	defer s.Close()
 	client := s.Client()
@@ -219,7 +219,7 @@ func TestManualDuringImportPostgres(t *testing.T) {
 			if i%2 == 1 {
 				body = "Transfer-Encoding: chunked\r\n\r\n2a\r\n{"
 			}
-			_, err = fmt.Fprintf(c, "POST /ads/import?stall HTTP/1.1\r\nHost: localhost\r\nAuthorization: %s\r\nExpect: 100-continue\r\n%s", f.owner, body)
+			_, err = fmt.Fprintf(c, "POST /ads/import?stall HTTP/1.1\r\nHost: localhost\r\nAuthorization: %s\r\nExpect: 100-continue\r\n%s", fixtureHeader(f.owner), body)
 			require.NoError(t, err)
 			interim, err := http.ReadResponse(bufio.NewReader(c), nil)
 			require.NoError(t, err)
@@ -244,7 +244,7 @@ func TestManualDuringImportPostgres(t *testing.T) {
 	fill(func() {
 		excess(t, s)
 		r := httptest.NewRequestWithContext(f.ctx, "POST", "/ads", strings.NewReader(`{"title":"manual","price_cents":12,"photo_url":""}`))
-		r.Header.Set("Authorization", f.owner)
+		r.Header.Set("Authorization", fixtureHeader(f.owner))
 		w := httptest.NewRecorder()
 		f.router.ServeHTTP(w, r)
 		require.Equal(t, 201, w.Code)
@@ -419,7 +419,7 @@ func TestConcurrentImportPostgres(t *testing.T) {
 				}
 				return nil
 			}
-			left, right := Config{}.router(f.pool(cfg)), Config{}.router(f.pool(cfg.Copy()))
+			left, right := Config{}.router(fixtureIdentity, f.pool(cfg)), Config{}.router(fixtureIdentity, f.pool(cfg.Copy()))
 			before := f.snapshot()
 			blocker := f.hold("LOCK TABLE ads IN SHARE MODE")
 			first := f.start(left, "race", batchJSON, 8*time.Second)

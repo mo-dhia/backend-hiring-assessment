@@ -76,6 +76,7 @@ func TestGetAdByIDPostgres(t *testing.T) {
 		t.Setenv("IDENTITY_TIMEOUT", timeout)
 		before := calls.Load()
 		rec := httptest.NewRecorder()
+		clearAuthEnv(t)
 		err := run(func(_ context.Context, _ string, router http.Handler) error {
 			req := httptest.NewRequestWithContext(ctx, http.MethodGet, path+"?user_id="+carol, nil)
 			req.Header.Set("Authorization", carol)

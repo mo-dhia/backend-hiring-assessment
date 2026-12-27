@@ -94,7 +94,7 @@ func TestAdUsername(t *testing.T) {
 	ad := domain.Ad{ID: 7, UserID: "seller"}
 	store.On("GetAdByID", mock.Anything, ad.ID).Return(ad, nil)
 	store.On("SearchAds", mock.Anything, adsdao.SearchAdsRequest{}).Return([]domain.Ad{ad}, nil).Once()
-	router := Config{IdentityURL: srv.URL, IdentityTimeout: 500 * time.Millisecond}.router(store)
+	router := Config{IdentityURL: srv.URL, IdentityTimeout: 500 * time.Millisecond}.router(nil, store)
 
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, "GET", "/ads", nil))
@@ -124,7 +124,7 @@ func TestAdUsername(t *testing.T) {
 	receive(t, stopped)
 	response.Store("success")
 	assertUsername(t, detailRequest(ctx, router, 7), `"Sam"`)
-	assertUsername(t, detailRequest(ctx, Config{IdentityURL: ":bad-url"}.router(store), 7), "null")
+	assertUsername(t, detailRequest(ctx, Config{IdentityURL: ":bad-url"}.router(nil, store), 7), "null")
 	require.Equal(t, before+3, calls.Load())
 }
 
@@ -136,7 +136,7 @@ func TestHeadAd(t *testing.T) {
 	store.On("GetAdByID", mock.Anything, domain.AdID(8)).Return(domain.Ad{}, adsdao.ErrNotFound).Once()
 	store.On("GetAdByID", mock.Anything, domain.AdID(9)).Return(domain.Ad{}, errors.New("offline")).Once()
 
-	srv := httptest.NewServer(newRouter(store, users, slog.New(slog.DiscardHandler)))
+	srv := httptest.NewServer(newRouter(nil, store, users, slog.New(slog.DiscardHandler)))
 	defer srv.Close()
 	check := func(method, path string, status, totalLookups int) {
 		t.Helper()
@@ -232,7 +232,7 @@ func TestUsernameConcurrency(t *testing.T) {
 				ad := domain.Ad{ID: domain.AdID(id), UserID: name}
 				store.On("GetAdByID", mock.Anything, ad.ID).Return(ad, nil)
 			}
-			router := newRouter(store, users, slog.New(sink))
+			router := newRouter(nil, store, users, slog.New(sink))
 			for range limit {
 				requests.Go(func() { detailRequest(t.Context(), router, 0) })
 			}
@@ -293,7 +293,7 @@ func TestUsernameConcurrency(t *testing.T) {
 		ad := domain.Ad{ID: domain.AdID(id), UserID: name}
 		store.On("GetAdByID", mock.Anything, ad.ID).Return(ad, nil)
 	}
-	router := newRouter(store, users, slog.New(slog.DiscardHandler))
+	router := newRouter(nil, store, users, slog.New(slog.DiscardHandler))
 	start := func(ctx context.Context, id int) <-chan *httptest.ResponseRecorder {
 		done := make(chan *httptest.ResponseRecorder, 1)
 		workers.Go(func() { done <- detailRequest(ctx, router, id) })
@@ -393,7 +393,7 @@ func TestBlockedIdentityDials(t *testing.T) {
 	}
 	store := mockdao.New(t)
 	store.On("GetAdByID", mock.Anything, domain.AdID(7)).Return(domain.Ad{ID: 7, UserID: "seller"}, nil)
-	router := Config{IdentityURL: srv.URL, IdentityTimeout: 100 * time.Millisecond}.router(store)
+	router := Config{IdentityURL: srv.URL, IdentityTimeout: 100 * time.Millisecond}.router(nil, store)
 	for range 2 {
 		assertUsername(t, detailRequest(ctx, router, 7), "null")
 	}
@@ -403,7 +403,7 @@ func TestBlockedIdentityDials(t *testing.T) {
 	caller, stop := context.WithCancel(httptrace.WithClientTrace(ctx, trace))
 	defer stop()
 	done := make(chan *httptest.ResponseRecorder, 1)
-	slow := Config{IdentityURL: srv.URL, IdentityTimeout: 2 * time.Second}.router(store)
+	slow := Config{IdentityURL: srv.URL, IdentityTimeout: 2 * time.Second}.router(nil, store)
 	workers.Go(func() { done <- detailRequest(caller, slow, 7) })
 	receive(t, acquiring)
 	stop()

@@ -4,6 +4,8 @@ Suppose a seller imports a bike and a desk. The original handler could save the 
 
 ## What ships
 
+Every attempt requires `ads:import`, including a retry of an empty batch. A renewed token must identify the original owner. Forward imports and retries over HTTP/1.1 or later. An HTTP/1.0 proxy hop causes a `400` before the API checks the key.
+
 [POST /ads/import](README.md#import-ads) commits a batch of up to 500 items in one transaction. With an `Idempotency-Key` the same transaction records the owner, key hash, digest of the ordered values and resulting IDs. A unique owner and key pair serializes competing attempts. A waiting caller can time out safely before creating another batch.
 
 The digest uses decoded fields, so JSON whitespace and field order do not matter. Ad order and exact cents do. Matching retries return the original `201` and IDs, even after deletion. A different batch returns `409`. A damaged receipt returns `500` for investigation. Replaying a legacy receipt takes precedence over today's blank-ad rule.
@@ -20,7 +22,7 @@ The supported retry window is **seven days from first success**. A replay never 
 
 ## Rollout and tests
 
-Pause imports while installing [migration 003](operations.md#upgrade-an-existing-volume). Enable client retries only when every target preserves keys and uses the same receipt store. An older server can ignore a key and still return success. Keep capable servers available through rollback or stop imports and reconcile. Drain older writers before relying on blank-ad rejection.
+Pause imports while installing [migration 003](operations.md#upgrade-an-existing-volume). Enable client retries only when every target preserves keys and uses the same receipt store. An older server can ignore a key and still return success. During rollback keep only servers that verify tokens and honor keys, or stop imports and reconcile. Drain older writers before relying on blank-ad rejection.
 
 Start with one importer. Check duplicate reports, conflicts, errors and read latency. Stop on unexplained duplicates or missing receipts. Restore ads and receipts together.
 
