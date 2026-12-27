@@ -27,6 +27,10 @@ docker compose exec -T ads-database psql -X -U ads -d ads \
 
 3. Verify the installed schemas against your migration record. Run **only missing steps**, in order. For a database without [003](internal/cmd/ads-api/dao/postgres/migrations/003_import_receipts.sql), run `python3 ads/upgrade.py migrate "$volume"`. If [004](internal/cmd/ads-api/dao/postgres/migrations/004_manual_publications.sql) is already installed, preserve its `opens_at` and history.
 
+   Before installing 004, the quota command checks the stock receipt columns, primary key, completion index and result function signature. New imports reserve a key with three empty result fields. Completion needs the full timestamp precision for replay. On `missing or incompatible migration 003`, keep writers stopped, compare the schema with 003 and rehearse the repair on a restored copy. Preserve existing keys, timestamps and results. Dropping the table can turn a retry into a duplicate import.
+
+   Review custom constraints, indexes, triggers, function bodies, permissions and stored data separately. The helper cannot certify a customized database.
+
 4. For an older database missing 004, decide when the five-post limit starts. Surviving ads mix manual posts and imports, and deleted ads are missing.
 
    - **From cutover**, with Product agreement, run `python3 ads/upgrade.py quota "$volume" --start-now`. Deploy every enforcing writer together. The next five manual posts count immediately. Five earlier posts and five new ones could fall within the first day. After 24 hours the ledger covers the full window.
@@ -51,6 +55,8 @@ The seven write slots normally leave three connections for reads. Canceled trans
 Manual publication time is recorded in the transaction after inserting the ad. A delayed commit shortens the interval from visibility to expiry. For example, an event recorded at noon and visible at 12:02 expires at noon the next day. Confirm these semantics before rollout. A requirement based on visibility would need a different clock and recovery design.
 
 `GET /health` is liveness only. Check database access and schema readiness separately. Drain traffic before shutdown. The server allows five seconds after a termination signal, shorter than a full POST budget. Monitor `500`, `503`, quota refusals and missing seller names. Optional warnings are rate limited. Keep stderr flowing and restrict access to panic logs. Avoid logging keys, owner headers or payloads.
+
+When rolling out 1.7.1, watch `400` rates for GET and HEAD on `/ads`. Check [query encoding](README.md#filter-the-list), including tracking links. Pause the rollout if clients are affected. Reverting the stricter parsing can silently broaden a search again.
 
 ## Data retention and deployment
 
