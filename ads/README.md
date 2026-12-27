@@ -75,4 +75,6 @@ The owner receives `204`. An absent ad, different owner or invalid owner UUID gi
 | `413` | Reduce the upload size or item count. A complete 501st value takes precedence over later syntax errors. |
 | `503` | Wait for `Retry-After`. Capacity or lock contention usually means one second. A scheduled quota start can take longer. |
 
-An overloaded import can be refused before its body is read. For service settings, upgrades and recovery, see [operations](operations.md).
+An overloaded import can be refused before its body is read. On HTTP/1 the server can also send a redirect (`307`), `404` or `405` before an upload finishes. It closes the connection after replying if it leaves a body unread. Check the path and method before resending.
+
+For service settings, upgrades and recovery, see [operations](operations.md).
